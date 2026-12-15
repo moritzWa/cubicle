@@ -143,6 +143,10 @@ Chat UI, billing, multi-tenant auth, profile hydration, image returns, parallel 
   several and never see others'. Identity is a token issued per harness session by the
   CLI, because MCP server processes are shared across sessions. See docs/ownership.md.
 - Reconnect, never replace: a missing VM is an error naming the computer.
+- Shared computers (owner `shared`, adopted VMs by default): every agent sees them and
+  holds one by an exclusive claim that renews with use and ends on release, 15 idle
+  minutes or an archived session. Replaced admin-only `reassign` as the way an agent
+  gets the signed-in browser, so the user never hands computers out.
 - Backups are full VM disks (overlay plus backing chain), APFS-cloned. Restore was
   tested end to end with a synthetic HttpOnly cookie and localStorage. docs/recovery.md.
 - Chromium runs with `--password-store=basic` on named profiles, version pinned.

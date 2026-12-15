@@ -1,17 +1,50 @@
 # Ownership and identity
 
-Each computer belongs to exactly one agent. An agent can own several
-computers. The server, not the prompt, enforces this:
+A computer either belongs to exactly one agent, or it is shared. An agent
+can own several computers. The server, not the prompt, enforces this:
 
-- An agent only ever lists its own computers (`computer_list`).
-- Every tool call resolves the computer among the caller's own. Another
-  agent's computer gets the same "No computer ... among yours" answer as a
-  name that does not exist, so agents cannot discover each other by probing.
-- Ownership is checked again after the per-computer lock is taken, so a
-  reassignment while a call waits is honored.
+- An agent lists its own computers plus the shared ones (`computer_list`),
+  never another agent's own computers.
+- Every tool call resolves the computer among the caller's own and the shared
+  ones. Another agent's own computer gets the same "No computer ... among
+  yours" answer as a name that does not exist, so agents cannot discover each
+  other by probing.
+- Ownership and claims are checked again after the per-computer lock is
+  taken, so a change while a call waits is honored.
+- An agent that needs a computer and has none makes one with
+  `computer_create`. Nobody has to give it one.
 - Changing ownership is manual: `cubicle reassign <computer> <agent>` in a
-  terminal. There is no MCP tool for it, nor for restore, recreate, backup or
-  erase.
+  terminal. There is no MCP tool for it, nor for share, restore, recreate,
+  backup or erase.
+
+## Shared computers
+
+A shared computer (owner `shared`) is one every agent may use, one at a time,
+such as an adopted VM holding the user's signed-in browser. It works like a
+lease:
+
+- Any tool call on a free shared computer claims it for the caller.
+  `computer_claim` does the same explicitly, and with `wait_seconds` waits
+  for the current holder.
+- The claim is exclusive. Every action renews it. It ends with
+  `computer_release`, after 15 minutes without actions
+  (`CUBICLE_CLAIM_IDLE_MS`), or when the holding OpenCode session is
+  archived.
+- While another agent holds it, every call answers "<computer> is busy: held
+  by <session title> (<agent>) since <time> ... ~N min". Nothing is stolen
+  and nothing waits silently: the busy check runs before the call queues, so
+  the holder's running action is never interrupted.
+- Claims live in the ledger (`claims` table), so they survive a server
+  restart and are shared between server processes.
+- A subagent has its top-level session's identity, so it holds the same
+  claim as its parent.
+- A computer is used by name when it is shared: a call without `computer`
+  only ever picks one of the caller's own computers.
+- Agents can never erase a shared computer. Stop needs the claim.
+- `cubicle share <computer> [--holder <agent>]` makes a computer shared;
+  `--holder` keeps whoever uses it now holding it, so migrating a computer
+  in use does not interrupt that agent. `cubicle release <computer>` ends any
+  claim. `cubicle reassign <computer> <agent>` makes it private again.
 
 Actions on different computers run in parallel. Actions on one computer are
 serialized: an in-process queue per computer, plus a lease row in the ledger so
@@ -26,10 +59,10 @@ browser profile) exactly as it is. It reads the VM's state and identity and
 never starts, stops, renames, recreates or writes to it. There is no MCP tool
 for it.
 
-- Adopted computers start out owned by `unassigned`. No agent identity can
-  have that name, so no agent can list, resolve or use the computer until
-  `cubicle reassign <computer> <agent>` hands it over (and
-  `cubicle reassign <computer> unassigned` takes it back).
+- Adopted computers start out shared: every agent sees them and claims them
+  when needed. `--owner <agent>` makes one private to that agent, and
+  `--owner unassigned` hides it from every agent. No agent identity can be
+  named `shared`, `unassigned` or `admin`.
 - `erase` and `recreate` refuse an adopted computer unless the admin adds
   `--force-adopted`. Agents can never pass it.
 - The Cua backend's name guard (`cubicle-*`) still applies to everything

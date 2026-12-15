@@ -14,6 +14,17 @@ import { ensureHome, ledgerDbPath, ledgerJsonPath } from './paths'
 /** Owner of computers no agent may see, until `cubicle reassign` gives them to one. */
 export const UNASSIGNED = 'unassigned'
 
+/**
+ * Owner of shared computers (for example an adopted VM with a signed-in
+ * browser): every agent sees them, and one agent at a time holds a claim.
+ */
+export const SHARED = 'shared'
+
+/** Who holds a shared computer right now. Times are epoch milliseconds. */
+export type Claim = { computer_id: string; holder: string; since: number; expires_at: number }
+
+export type ClaimResult = { ok: true; claim: Claim; renewed: boolean } | { ok: false; claim: Claim }
+
 export type ComputerState = 'creating' | 'running' | 'stopped' | 'unavailable' | 'erased'
 
 export type Profile = {
@@ -96,6 +107,12 @@ CREATE TABLE IF NOT EXISTS backups (
 CREATE TABLE IF NOT EXISTS leases (
   computer_id TEXT PRIMARY KEY,
   holder TEXT NOT NULL,
+  expires_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS claims (
+  computer_id TEXT PRIMARY KEY,
+  holder TEXT NOT NULL,
+  since INTEGER NOT NULL,
   expires_at INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS events (
@@ -252,7 +269,65 @@ export class Ledger {
       if (!c) throw new Error(`no computer ${id}`)
       this.db.query('UPDATE computers SET owner = ? WHERE id = ?').run(toAgent, id)
       this.db.query('DELETE FROM leases WHERE computer_id = ?').run(id)
+      this.db.query('DELETE FROM claims WHERE computer_id = ?').run(id)
       this.logLocked(actor, id, 'reassigned', `${c.owner} -> ${toAgent}`)
+    })
+  }
+
+  /**
+   * Make a computer shared. holder optionally keeps whoever is using it now
+   * (for example its previous owner) as the first claim holder.
+   */
+  share(id: string, opts: { holder?: string; now: number; idleMs: number }, actor = 'admin') {
+    this.write(() => {
+      const c = this.db.query('SELECT owner FROM computers WHERE id = ?').get(id) as any
+      if (!c) throw new Error(`no computer ${id}`)
+      this.db.query('UPDATE computers SET owner = ? WHERE id = ?').run(SHARED, id)
+      this.db.query('DELETE FROM claims WHERE computer_id = ?').run(id)
+      if (opts.holder)
+        this.db.query('INSERT INTO claims (computer_id, holder, since, expires_at) VALUES (?, ?, ?, ?)').run(id, opts.holder, opts.now, opts.now + opts.idleMs)
+      this.logLocked(actor, id, 'shared', `${c.owner} -> ${SHARED}${opts.holder ? `, claimed by ${opts.holder}` : ''}`)
+    })
+  }
+
+  // ---- claims on shared computers (survive restarts) -----------------------
+
+  claimOf(computerId: string): Claim | null {
+    return (this.db.query('SELECT computer_id, holder, since, expires_at FROM claims WHERE computer_id = ?').get(computerId) as Claim) ?? null
+  }
+
+  /**
+   * Take or renew the claim. Free, expired, or taken over because its holder
+   * is gone (holderGone): the caller gets it. Held by someone else: refused,
+   * with the current claim.
+   */
+  claim(computerId: string, holder: string, opts: { now: number; idleMs: number; holderGone?: (h: string) => boolean }): ClaimResult {
+    return this.write(() => {
+      const cur = this.claimOf(computerId)
+      if (cur && cur.holder === holder) {
+        const claim = { ...cur, expires_at: opts.now + opts.idleMs }
+        this.db.query('UPDATE claims SET expires_at = ? WHERE computer_id = ?').run(claim.expires_at, computerId)
+        return { ok: true as const, claim, renewed: true }
+      }
+      if (cur && cur.expires_at > opts.now && !opts.holderGone?.(cur.holder)) return { ok: false as const, claim: cur }
+      const claim = { computer_id: computerId, holder, since: opts.now, expires_at: opts.now + opts.idleMs }
+      this.db
+        .query('INSERT INTO claims (computer_id, holder, since, expires_at) VALUES (?, ?, ?, ?) ON CONFLICT(computer_id) DO UPDATE SET holder = excluded.holder, since = excluded.since, expires_at = excluded.expires_at')
+        .run(computerId, holder, claim.since, claim.expires_at)
+      const why = cur ? (cur.expires_at <= opts.now ? `, ${cur.holder}'s claim had expired` : `, ${cur.holder} is gone`) : ''
+      this.logLocked(holder, computerId, 'claimed', `until idle${why}`)
+      return { ok: true as const, claim, renewed: false }
+    })
+  }
+
+  /** Release a claim. holder null: whoever holds it (admin). Returns whether one was released. */
+  releaseClaim(computerId: string, holder: string | null, actor = holder ?? 'admin'): boolean {
+    return this.write(() => {
+      const r = holder
+        ? this.db.query('DELETE FROM claims WHERE computer_id = ? AND holder = ?').run(computerId, holder)
+        : this.db.query('DELETE FROM claims WHERE computer_id = ?').run(computerId)
+      if (r.changes) this.logLocked(actor, computerId, 'released', '')
+      return r.changes > 0
     })
   }
 
@@ -327,7 +402,17 @@ export class Ledger {
         cua_uid: c.cua_uid,
         backend: c.backend,
         owner: c.owner,
-        owner_label: c.owner === UNASSIGNED ? 'unassigned (admin only, no agent can see it)' : (this.agent(c.owner)?.label ?? null),
+        owner_label:
+          c.owner === UNASSIGNED
+            ? 'unassigned (admin only, no agent can see it)'
+            : c.owner === SHARED
+              ? 'shared (every agent sees it; one claims it at a time)'
+              : (this.agent(c.owner)?.label ?? null),
+        shared: c.owner === SHARED,
+        claim: (() => {
+          const cl = c.owner === SHARED ? this.claimOf(c.id) : null
+          return cl ? { holder: cl.holder, since: new Date(cl.since).toISOString(), expires_at: new Date(cl.expires_at).toISOString() } : null
+        })(),
         state: c.state,
         created_at: c.created_at,
         last_used_at: c.last_used_at,

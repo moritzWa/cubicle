@@ -4,7 +4,7 @@ import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { setup, tempHome } from './helpers'
 import { ADMIN, issueToken, IdentityError } from '../src/identity'
 import { AdminOnly, AdoptedProtected, NotYours } from '../src/service'
-import { Ledger, UNASSIGNED } from '../src/ledger'
+import { Ledger, SHARED, UNASSIGNED } from '../src/ledger'
 
 const PROFILE = { name: 'personal', path: '/home/cua/chromium-personal', sites: ['LinkedIn', 'Instagram'] }
 
@@ -18,12 +18,12 @@ describe('adopt', () => {
     expect(vm.state).toBe('stopped')
     expect(vm.log).toEqual([])
     expect(fake.vms.size).toBe(1)
-    expect(c).toMatchObject({ cua_id: 'fake:profile-proof', cua_uid: vm.uid, state: 'stopped', owner: UNASSIGNED, adopted: true })
+    expect(c).toMatchObject({ cua_id: 'fake:profile-proof', cua_uid: vm.uid, state: 'stopped', owner: SHARED, adopted: true })
     expect(c.profiles).toEqual([{ ...PROFILE, accounts: [], last_verified_login: null }])
     expect(ledger.events(c.id).map((e) => e.action)).toEqual(['adopted'])
 
     const json = JSON.parse(readFileSync(join(home, 'ledger.json'), 'utf8'))
-    expect(json.computers[0]).toMatchObject({ id: c.id, adopted: true, owner: UNASSIGNED })
+    expect(json.computers[0]).toMatchObject({ id: c.id, adopted: true, owner: SHARED, shared: true, claim: null })
     expect(json.computers[0].protected).toContain('adopted')
   })
 
@@ -73,7 +73,7 @@ describe('unassigned adopted computers', () => {
     const { svc, fake, agent } = setup()
     const A = agent('agent-a')
     fake.addExisting('fake:secret', 'stopped')
-    const c = await svc.adopt(ADMIN, 'fake:secret', { name: 'secret' })
+    const c = await svc.adopt(ADMIN, 'fake:secret', { name: 'secret', owner: UNASSIGNED })
 
     expect(svc.list(A)).toEqual([])
     for (const ref of [c.id, 'secret']) {
@@ -92,7 +92,7 @@ describe('unassigned adopted computers', () => {
 
   test('no agent identity can take the reserved owner names', () => {
     const { ledger } = setup()
-    for (const name of [UNASSIGNED, 'admin', 'admin:x', 'Unassigned']) expect(() => issueToken(ledger, { name })).toThrow(IdentityError)
+    for (const name of [UNASSIGNED, SHARED, 'Shared', 'admin', 'admin:x', 'Unassigned']) expect(() => issueToken(ledger, { name })).toThrow(IdentityError)
   })
 })
 

@@ -80,7 +80,7 @@ describe('ownership', () => {
   test('an agent can own several computers and must name one when it has more than one', async () => {
     const { svc, agent } = setup()
     const A = agent('agent-a')
-    await expect(svc.use(A, undefined, async () => 1)).rejects.toThrow(/no computer yet/)
+    await expect(svc.use(A, undefined, async () => 1)).rejects.toThrow(/no computer of your own yet/)
     await svc.create(A, 'one')
     expect(await svc.use(A, undefined, async (_vm, c) => c.name)).toBe('one')
     await svc.create(A, 'two')

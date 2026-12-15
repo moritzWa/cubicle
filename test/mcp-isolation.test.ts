@@ -3,7 +3,7 @@ import { test, expect, afterAll } from 'bun:test'
 import { join } from 'node:path'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
-import { Ledger } from '../src/ledger'
+import { Ledger, SHARED } from '../src/ledger'
 import { issueToken } from '../src/identity'
 import { tempHome } from './helpers'
 
@@ -30,7 +30,13 @@ const call = async (name: string, args: Record<string, unknown>) => {
 test('admin operations are not exposed as tools', async () => {
   const names = (await client.listTools()).tools.map((t) => t.name)
   expect(names).toContain('computer_create')
-  for (const n of names) expect(n).not.toMatch(/reassign|restore|erase|recreate|backup|admin/)
+  expect(names).toEqual(expect.arrayContaining(['computer_claim', 'computer_release']))
+  for (const n of names) expect(n).not.toMatch(/reassign|restore|erase|recreate|backup|admin|share/)
+})
+
+test('no tool tells an agent to ask the user to assign or reassign a computer', async () => {
+  const { tools } = await client.listTools()
+  for (const t of tools) expect(`${t.description} ${JSON.stringify(t.inputSchema)}`).not.toMatch(/reassign|cubicle share|assign (it|a computer|computers)|give (you|it) (a|the) computer/i)
 })
 
 test('agents only see and drive their own computers over MCP', async () => {
@@ -56,4 +62,25 @@ test('calls without a valid identity are refused', async () => {
   expect(none.error).toBe(true)
   expect(none.text).toMatch(/cubicle agent token/)
   expect((await call('computer_shell', { agent_token: 'cbt_guess', command: 'id' })).error).toBe(true)
+})
+
+test('a shared computer is visible to every agent; the second claimant gets busy until the first releases', async () => {
+  ledger.insertComputer({
+    id: 'cmp_shared00001', name: 'personal-chromium', owner: SHARED, backend: 'fake', cua_id: 'fake:personal', cua_uid: null,
+    state: 'running', image: null, chromium_version: null, profiles: [], disk_paths: [], adopted: true,
+  })
+  for (const t of [A, B]) {
+    const row = JSON.parse((await call('computer_list', { agent_token: t })).text).find((c: any) => c.name === 'personal-chromium')
+    expect(row).toMatchObject({ shared: true, claim: expect.stringMatching(/^free/) })
+  }
+  expect((await call('computer_claim', { agent_token: A, computer: 'personal-chromium' })).text).toMatch(/^claimed personal-chromium/)
+  const busy = await call('computer_claim', { agent_token: B, computer: 'personal-chromium' })
+  expect(busy.error).toBe(true)
+  expect(busy.text).toMatch(/personal-chromium is busy: held by agent-a since/)
+  const rowB = JSON.parse((await call('computer_list', { agent_token: B })).text).find((c: any) => c.name === 'personal-chromium')
+  expect(rowB.claim).toMatch(/^busy: held by agent-a/)
+  expect((await call('computer_release', { agent_token: B, computer: 'personal-chromium' })).text).toMatch(/not holding/)
+  expect((await call('computer_release', { agent_token: A, computer: 'personal-chromium' })).text).toBe('released personal-chromium')
+  expect((await call('computer_claim', { agent_token: B, computer: 'personal-chromium' })).text).toMatch(/^claimed personal-chromium/)
+  expect((await call('computer_release', { agent_token: B, computer: 'personal-chromium' })).error).toBe(false)
 })

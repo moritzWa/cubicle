@@ -19,7 +19,7 @@ import { Database } from 'bun:sqlite'
 import { existsSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
-import { UNASSIGNED, type Ledger } from './ledger'
+import { SHARED, UNASSIGNED, type Ledger } from './ledger'
 
 export type Caller = { kind: 'agent'; agentId: string } | { kind: 'admin' }
 
@@ -61,6 +61,31 @@ export function opencodeRootSession(id: string, env = process.env): string {
   return id
 }
 
+/**
+ * What OpenCode knows about the session behind an agent id: its title, and
+ * whether it is gone (archived). A session that cannot be found (not an
+ * OpenCode identity, another database, unreadable) is never reported as gone.
+ */
+export function opencodeSessionInfo(agentId: string, env = process.env): { title: string | null; gone: boolean } {
+  const m = /^opencode:(ses_[A-Za-z0-9]+)$/.exec(agentId)
+  if (!m) return { title: null, gone: false }
+  for (const path of opencodeDbs(env)) {
+    let db: Database | undefined
+    try {
+      db = new Database(path, { readonly: true })
+      const cols = (db.query("SELECT name FROM pragma_table_info('session_v2')").all() as { name: string }[]).map((c) => c.name)
+      const row = db.query(`SELECT title${cols.includes('time_archived') ? ', time_archived' : ''} FROM session_v2 WHERE id = ?`).get(m[1]!) as any
+      if (!row) continue
+      return { title: row.title ?? null, gone: !!row.time_archived }
+    } catch {
+      continue
+    } finally {
+      db?.close()
+    }
+  }
+  return { title: null, gone: false }
+}
+
 /** The session this shell belongs to, from the harness's environment. A subagent maps to its top-level session. */
 export function sessionFromEnv(env = process.env): { id: string; key: string; via?: string } | null {
   if (env.OPENCODE_SESSION_ID) {
@@ -73,7 +98,7 @@ export function sessionFromEnv(env = process.env): { id: string; key: string; vi
 }
 
 const NAME = /^[a-zA-Z0-9][a-zA-Z0-9:._-]{0,127}$/
-const RESERVED = new RegExp(`^(${UNASSIGNED}|admin)(:|$)`, 'i')
+const RESERVED = new RegExp(`^(${UNASSIGNED}|${SHARED}|admin)(:|$)`, 'i')
 
 /** Issue (or return the existing) token for this session, or for an explicitly named agent. */
 export function issueToken(ledger: Ledger, opts: { name?: string; label?: string; env?: NodeJS.ProcessEnv } = {}) {

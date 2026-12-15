@@ -4,8 +4,10 @@
  *
  * Every tool call carries the caller's identity (agent_token, or
  * CUBICLE_AGENT_TOKEN for a server dedicated to one agent) and acts only on
- * computers that agent owns. There is no tool to reassign, restore or list
- * other agents' computers: those are CLI-only (bin/cubicle.ts).
+ * computers that agent owns, or on shared computers it holds a claim on
+ * (taken automatically on first use, or with computer_claim). There is no
+ * tool to reassign, share, restore or list other agents' own computers:
+ * those are CLI-only (bin/cubicle.ts).
  */
 import { loadEnv } from '../src/env'
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
@@ -17,6 +19,7 @@ import { paste } from '../src/paste'
 import { listValues } from '../src/stash'
 import { makeService } from '../src/setup'
 import { callerFromToken, type Caller } from '../src/identity'
+import { SHARED } from '../src/ledger'
 import { DEFAULT_PROFILE, ensureBrowser, checkProfileName } from '../src/browser'
 import type { Vm } from '../src/vm'
 import type { Computer } from '../src/ledger'
@@ -46,7 +49,10 @@ const identity = {
     .string()
     .optional()
     .describe('Your Cubicle identity. Get it once by running `cubicle agent token` in your shell; pass it on every call.'),
-  computer: z.string().optional().describe('Which of your computers (name or id). Optional when you own exactly one.'),
+  computer: z
+    .string()
+    .optional()
+    .describe('Which computer (name or id): one of yours, or a shared one by name. Optional when you own exactly one.'),
 }
 type Ids = { agent_token?: string; computer?: string }
 
@@ -87,18 +93,65 @@ server.registerTool(
   'computer_list',
   {
     title: 'List my computers',
-    description: 'Your own computers: name, id, state, browser profiles. Other agents\' computers are never shown.',
+    description:
+      'Your own computers, plus shared computers (such as the user\'s signed-in browser) that any agent can claim: name, id, state, browser profiles, and for shared ones who holds them. Other agents\' own computers are never shown.',
     inputSchema: { agent_token: identity.agent_token },
   },
-  safe(async (a) =>
-    text(
+  safe(async (a) => {
+    const who = caller(a)
+    const me = who.kind === 'agent' ? who.agentId : 'admin'
+    return text(
       JSON.stringify(
-        svc.list(caller(a)).map((c) => ({ id: c.id, name: c.name, state: c.state, last_used_at: c.last_used_at, profiles: c.profiles })),
+        svc.list(who).map((c) => {
+          const row: Record<string, unknown> = { id: c.id, name: c.name, state: c.state, last_used_at: c.last_used_at, profiles: c.profiles }
+          if (c.owner !== SHARED) return row
+          const cl = svc.claimOf(c)
+          row.shared = true
+          row.claim = !cl
+            ? 'free: any tool call on it claims it for you'
+            : cl.holder === me
+              ? `held by you until computer_release or ${Math.round(svc.claimIdleMs / 60_000)} min idle`
+              : `busy: held by ${svc.holderName(cl.holder)} since ${new Date(cl.since).toISOString()}`
+          return row
+        }),
         null,
         1,
       ),
-    ),
-  ),
+    )
+  }),
+)
+
+server.registerTool(
+  'computer_claim',
+  {
+    title: 'Claim a shared computer',
+    description:
+      'Take a shared computer (see computer_list) for yourself. Any tool call on a free shared computer also claims it, so this is mainly for waiting: with wait_seconds it waits for the current holder to release it or go idle. Your claim is exclusive, renews with every action, and ends with computer_release or after idle minutes. It never takes a computer from another agent. Nobody has to hand a computer to you.',
+    inputSchema: {
+      agent_token: identity.agent_token,
+      computer: z.string().describe('Name or id of the shared computer'),
+      wait_seconds: z.number().min(0).max(600).optional().describe('How long to wait if another agent holds it (default 0: answer at once)'),
+    },
+  },
+  safe(async (a) => {
+    const r = await svc.claim(caller(a), a.computer, { waitMs: (a.wait_seconds ?? 0) * 1000 })
+    if (!r.claim) return text(`${r.computer.name} is your own computer; no claim needed`)
+    const until = Math.round(svc.claimIdleMs / 60_000)
+    return text(
+      `${r.renewed ? 'still holding' : 'claimed'} ${r.computer.name}${r.waitedMs > 1000 ? ` after waiting ${Math.round(r.waitedMs / 1000)}s` : ''}. ` +
+        `It is yours until you call computer_release, or after ${until} min without actions. Release it when you are done.`,
+    )
+  }),
+)
+
+server.registerTool(
+  'computer_release',
+  {
+    title: 'Release a shared computer',
+    description: 'Give back a shared computer you claimed, so other agents can use it. Call it as soon as you are done.',
+    inputSchema: { agent_token: identity.agent_token, computer: z.string().describe('Name or id of the shared computer') },
+  },
+  safe(async (a) => text(svc.release(caller(a), a.computer) ? `released ${a.computer}` : `you were not holding ${a.computer}`)),
 )
 
 server.registerTool(
@@ -106,7 +159,7 @@ server.registerTool(
   {
     title: 'Create a computer',
     description:
-      'Create a NEW computer (a local Linux VM with Chromium) owned by you. Takes a few minutes. Only call this when you really want another computer: an existing one that is stopped is started automatically by any other tool, and one that is unavailable must be fixed or restored by the user, not replaced.',
+      'Create a NEW computer (a local Linux VM with Chromium) owned by you; you need nobody\'s permission. Takes a few minutes. Only call this when you really want another computer: an existing one that is stopped is started automatically by any other tool, and one that is unavailable is reported, not replaced.',
     inputSchema: { agent_token: identity.agent_token, name: z.string().describe('A short name, unique among your computers') },
   },
   safe(async (a) => {

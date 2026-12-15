@@ -81,8 +81,10 @@ claude mcp add cubicle -- bun $PWD/bin/mcp.ts
 
 Computers are local Linux VMs (Cua, QEMU), one or more per agent. An agent gets its
 identity once with `bun bin/cubicle.ts agent token` in its own shell, passes it as
-`agent_token` on every call, and creates a computer with `computer_create`. It only
-ever sees its own computers. You manage them all from the CLI: `cubicle computers`,
+`agent_token` on every call, and creates a computer with `computer_create`. It sees
+its own computers plus shared ones (such as an adopted VM with your signed-in browser),
+which it claims when it needs them and releases when done; a second agent gets "busy"
+until then. You manage them all from the CLI: `cubicle computers`, `share`, `release`,
 `reassign`, `backup`, `restore`, `erase`. The old E2B path still works with
 `CUBICLE_BACKEND=e2b`.
 

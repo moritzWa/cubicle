@@ -35,12 +35,15 @@ cubicle computers                      every computer, with owner, state and dis
 cubicle create <name> --owner <agent>  a new local VM for an agent
 cubicle start <computer>               boot a stopped computer (same VM)
 cubicle stop <computer>                shut down, keeping the disk
-cubicle reassign <computer> <agent>    give a computer to another agent
+cubicle reassign <computer> <agent>    give a computer to another agent (or "shared")
+cubicle share <computer> [--holder <agent>]       every agent can see and claim it; --holder keeps a
+                                       current user holding it
+cubicle release <computer>             end whoever's claim on a shared computer
 cubicle erase <computer> --confirm <computer>     delete the VM and its disk (backups stay)
 cubicle recreate <computer> --confirm <computer>  new VM, same disk (backup, erase, restore)
 cubicle adopt <cua-id> --name <name> [--profile <guest path>] [--profile-name <n>] [--sites a,b] [--owner <agent>]
-                                       register an existing VM as it is; unassigned (no agent
-                                       sees it) until reassigned; erase/recreate then need
+                                       register an existing VM as it is; shared (agents claim it
+                                       one at a time) unless --owner; erase/recreate then need
                                        --force-adopted
 cubicle backup-register <computer> <dir>          record a backup made outside Cubicle
 cubicle backup <computer> [--leave-stopped]       full-disk backup (stops it for consistency)
@@ -63,7 +66,7 @@ const flag = (f: string) => {
   const i = rest.indexOf(f)
   return i === -1 ? null : (rest[i + 1] ?? '')
 }
-const VALUE_FLAGS = new Set(['--name', '--owner', '--confirm', '--as', '--file', '--value', '--note', '--rm', '--profile', '--profile-name', '--sites', '--accounts'])
+const VALUE_FLAGS = new Set(['--name', '--owner', '--holder', '--confirm', '--as', '--file', '--value', '--note', '--rm', '--profile', '--profile-name', '--sites', '--accounts'])
 const positional = rest.filter((a, i) => !a.startsWith('--') && !(i > 0 && VALUE_FLAGS.has(rest[i - 1]!)))
 const die = (msg: string): never => {
   console.error(msg)
@@ -82,7 +85,7 @@ if (cmd === 'setup') {
   process.exit(0)
 }
 
-const ADMIN_CMDS = ['agent', 'computers', 'create', 'adopt', 'start', 'stop', 'reassign', 'erase', 'recreate', 'backup', 'backup-register', 'backups', 'restore', 'events', 'ledger']
+const ADMIN_CMDS = ['agent', 'computers', 'create', 'adopt', 'start', 'stop', 'reassign', 'share', 'release', 'erase', 'recreate', 'backup', 'backup-register', 'backups', 'restore', 'events', 'ledger']
 const list = (s: string | null) => (s ? s.split(',').map((x) => x.trim()).filter(Boolean) : [])
 if (cmd && ADMIN_CMDS.includes(cmd)) {
   const svc = makeService()
@@ -104,8 +107,11 @@ if (cmd && ADMIN_CMDS.includes(cmd)) {
       case 'computers': {
         const rows = svc.list(ADMIN)
         if (!rows.length) console.log('no computers')
-        for (const c of rows)
-          console.log(`${c.id}  ${c.name.padEnd(16)} ${c.state.padEnd(11)} owner=${c.owner}  ${c.cua_id ?? '-'}  profiles=${c.profiles.map((p) => p.name).join(',') || '-'}${c.adopted ? '  adopted (protected)' : ''}`)
+        for (const c of rows) {
+          const cl = svc.claimOf(c)
+          const held = c.owner === 'shared' ? (cl ? `  held by ${svc.holderName(cl.holder)} until ${new Date(cl.expires_at).toISOString()} if idle` : '  free') : ''
+          console.log(`${c.id}  ${c.name.padEnd(16)} ${c.state.padEnd(11)} owner=${c.owner}  ${c.cua_id ?? '-'}  profiles=${c.profiles.map((p) => p.name).join(',') || '-'}${c.adopted ? '  adopted (protected)' : ''}${held}`)
+        }
         break
       }
       case 'create': {
@@ -127,7 +133,7 @@ if (cmd && ADMIN_CMDS.includes(cmd)) {
             ? { name: flag('--profile-name') ?? undefined, path: profilePath, sites: list(flag('--sites')), accounts: list(flag('--accounts')) }
             : undefined,
         })
-        console.log(`adopted ${c.cua_id} as ${c.name} (${c.id}), ${c.state}, owner ${c.owner}${c.owner === 'unassigned' ? ' (no agent can see it; cubicle reassign to hand it over)' : ''}`)
+        console.log(`adopted ${c.cua_id} as ${c.name} (${c.id}), ${c.state}, owner ${c.owner}${c.owner === 'shared' ? ' (every agent sees it and claims it when needed)' : c.owner === 'unassigned' ? ' (no agent can see it)' : ''}`)
         break
       }
       case 'backup-register': {
@@ -146,6 +152,18 @@ if (cmd && ADMIN_CMDS.includes(cmd)) {
         if (!a1 || !a2) die('cubicle reassign <computer> <agent>')
         const c = svc.reassign(ADMIN, a1!, a2!)
         console.log(`${c.name} now belongs to ${c.owner}`)
+        break
+      }
+      case 'share': {
+        if (!a1) die('cubicle share <computer> [--holder <agent>]')
+        const c = svc.share(ADMIN, a1!, { holder: flag('--holder') ?? undefined })
+        const cl = svc.claimOf(c)
+        console.log(`${c.name} is shared${cl ? `, held by ${cl.holder} until it has been idle ${Math.round(svc.claimIdleMs / 60_000)} min` : ''}`)
+        break
+      }
+      case 'release': {
+        if (!a1) die('cubicle release <computer>')
+        console.log(svc.release(ADMIN, a1!) ? `released ${a1}` : `${a1} was not claimed`)
         break
       }
       case 'erase': {
