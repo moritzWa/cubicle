@@ -21,6 +21,7 @@ const CUA = () => process.env.CUBICLE_CUA_BIN ?? 'cua'
 export const cuaPrefix = () => process.env.CUBICLE_CUA_PREFIX ?? 'cubicle-'
 const IMAGE = () => process.env.CUBICLE_CUA_IMAGE ?? 'linux'
 const MEMORY = () => process.env.CUBICLE_CUA_MEMORY ?? '3GB'
+export const spacesdDir = () => process.env.CUBICLE_SPACESD_DIR ?? `${process.env.HOME}/.cubicle/spacesd`
 
 type Run = { code: number; stdout: Uint8Array; stderr: string }
 
@@ -118,6 +119,14 @@ export class CuaTransport implements Transport {
     return bytes
   }
 
+  spawn(cmd: string, stdin?: ReadableStream<Uint8Array>) {
+    return Bun.spawn([CUA(), 'sandbox', 'exec', '-i', ref(this.id), '--', 'bash', '-c', cmd], {
+      stdin: stdin ?? new Blob(['']),
+      stdout: 'pipe',
+      stderr: 'pipe',
+    }) as Bun.Subprocess<any, 'pipe', 'pipe'>
+  }
+
   async viewerUrl() {
     const j = await cuaJson(['sandbox', 'view', ref(this.id), '--no-open'])
     return String(j.url ?? j.viewer_url ?? JSON.stringify(j))
@@ -136,13 +145,37 @@ export class CuaBackend implements Backend {
     )
     const t = new CuaTransport(name)
     await provisionCua(t)
+    const fix = await this.applyViewerFix(t).catch((e) => ({ action: 'viewer_fix_failed', detail: String(e?.message ?? e).slice(0, 300) }))
     const rec = sandboxRecord(name)
     return {
       handle: ref(name),
       uid: cuaUid(name),
       image: rec?.image_info?.pinned_ref ?? null,
       diskPaths: await this.diskPaths(name),
+      events: [fix],
     }
+  }
+
+  /**
+   * Swap in the patched cua-spacesd (Mac Option-layer typing and host
+   * clipboard in the browser viewer) built for exactly the guest's daemon
+   * version, keeping the original as cua-spacesd.orig.
+   */
+  async applyViewerFix(t: CuaTransport): Promise<{ action: string; detail: string }> {
+    const version = (await t.sh('cua-spacesd --version 2>/dev/null | awk \'{print $2}\'')).trim()
+    const arch = (await t.sh('uname -m')).trim()
+    const file = `${spacesdDir()}/cua-spacesd-${version}-viewer-fix-${arch}`
+    if (!/^\d+\.\d+\.\d+$/.test(version) || !existsSync(file)) return { action: 'viewer_fix_missing', detail: `no patched build for cua-spacesd ${version} ${arch} (${file})` }
+    const want = new Bun.CryptoHasher('sha256').update(await Bun.file(file).bytes()).digest('hex')
+    const have = (await t.sh("sha256sum /usr/local/bin/cua-spacesd | awk '{print $1}'")).trim()
+    if (have === want) return { action: 'viewer_fix', detail: `already patched (cua-spacesd ${version})` }
+    await t.sh('[ -e /usr/local/bin/cua-spacesd.orig ] || sudo cp -p /usr/local/bin/cua-spacesd /usr/local/bin/cua-spacesd.orig')
+    const r = await run(['sandbox', 'overlay', ref(t.id), `cua-spacesd=${file}`], { timeoutMs: 300_000 })
+    if (r.code !== 0) throw new Error(`cua sandbox overlay failed: ${(r.stderr || text(r)).trim().slice(0, 200)}`)
+    for (let i = 0; i < 60 && (await t.sh('echo up', 10_000)) !== 'up'; i++) await Bun.sleep(2000)
+    const now = (await t.sh("sha256sum /usr/local/bin/cua-spacesd | awk '{print $1}'")).trim()
+    if (now !== want) throw new Error(`after the overlay the guest daemon is ${now.slice(0, 12)}, expected ${want.slice(0, 12)}`)
+    return { action: 'viewer_fix', detail: `cua-spacesd ${version} patched (${want.slice(0, 12)}), original kept as cua-spacesd.orig` }
   }
 
   async status(handle: string): Promise<BackendStatus> {

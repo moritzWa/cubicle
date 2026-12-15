@@ -1,4 +1,6 @@
 /** In-memory backend for tests. Hooks let a test hold an operation open to prove overlap or serialization. */
+import { mkdirSync } from 'node:fs'
+import { join } from 'node:path'
 import type { Backend, BackendStatus, Created, Inspected, Transport } from './types'
 
 type FakeVm = { state: 'running' | 'stopped'; uid: string; files: Map<string, string>; log: string[] }
@@ -13,7 +15,19 @@ export class FakeBackend implements Backend {
   calls: string[] = []
   /** Called inside every sh(); a test can return a promise to hold the command open. */
   onSh: (handle: string, cmd: string) => Promise<void> | void = () => {}
+  /**
+   * With a root directory, each VM gets a real host directory as its home and
+   * spawn() runs real bash there, so profile archives can be tested end to end.
+   */
+  root: string | null = null
   private n = 0
+
+  homeOf(handle: string) {
+    if (!this.root) return '/home/cua'
+    const dir = join(this.root, handle.replace(/[^a-zA-Z0-9_-]/g, '_'), String(this.vms.get(handle)?.uid ?? 'none'), 'home', 'cua')
+    mkdirSync(dir, { recursive: true })
+    return dir
+  }
 
   async create(name: string): Promise<Created> {
     this.calls.push(`create ${name}`)
@@ -51,10 +65,16 @@ export class FakeBackend implements Backend {
       if (!v || v.state !== 'running') throw new Error(`${handle} is not running`)
       return v
     }
+    const home = this.homeOf(handle)
     return {
       id: handle,
-      home: '/home/cua',
+      home,
       display: ':1',
+      spawn(cmd: string, stdin?: ReadableStream<Uint8Array>) {
+        vm().log.push(cmd)
+        if (!self.root) throw new Error('fake spawn needs FakeBackend.root')
+        return Bun.spawn(['bash', '-c', cmd], { cwd: home, env: { ...process.env, HOME: home }, stdin: stdin ?? new Blob(['']), stdout: 'pipe', stderr: 'pipe' }) as Bun.Subprocess<any, 'pipe', 'pipe'>
+      },
       async sh(cmd: string) {
         vm().log.push(cmd)
         await self.onSh(handle, cmd)

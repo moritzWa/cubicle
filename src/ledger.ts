@@ -25,7 +25,8 @@ export type Claim = { computer_id: string; holder: string; since: number; expire
 
 export type ClaimResult = { ok: true; claim: Claim; renewed: boolean } | { ok: false; claim: Claim }
 
-export type ComputerState = 'creating' | 'running' | 'stopped' | 'unavailable' | 'erased'
+/** archived: VM and disk deleted after its browser profiles were saved; using the name restores it. */
+export type ComputerState = 'creating' | 'running' | 'stopped' | 'unavailable' | 'erased' | 'archived'
 
 export type Profile = {
   name: string
@@ -338,7 +339,8 @@ export class Ledger {
       this.db
         .query('INSERT INTO backups (id, computer_id, path, created_at, bytes, clone, manifest) VALUES (?, ?, ?, ?, ?, ?, ?)')
         .run(b.id, b.computer_id, b.path, b.created_at, b.bytes, b.clone ? 1 : 0, JSON.stringify(b.manifest))
-      this.logLocked('admin', b.computer_id, 'backup', b.path)
+      const profiles = (b.manifest as any)?.kind === 'profiles'
+      this.logLocked(profiles ? 'cubicle' : 'admin', b.computer_id, profiles ? 'profiles_saved' : 'backup', b.path)
     })
   }
 
@@ -351,6 +353,27 @@ export class Ledger {
 
   backup(id: string): Backup | null {
     return this.backups().find((b) => b.id === id) ?? null
+  }
+
+  /** Forget a backup whose file was removed (retention pruning). */
+  deleteBackup(id: string, actor = 'cubicle') {
+    this.write(() => {
+      const b = this.db.query('SELECT computer_id, path FROM backups WHERE id = ?').get(id) as any
+      if (!b) return
+      this.db.query('DELETE FROM backups WHERE id = ?').run(id)
+      this.logLocked(actor, b.computer_id, 'backup_pruned', b.path)
+    })
+  }
+
+  /** When an event with this action last happened for a computer, or null. */
+  lastEventAt(computerId: string, action: string): string | null {
+    const r = this.db.query('SELECT at FROM events WHERE computer_id = ? AND action = ? ORDER BY seq DESC LIMIT 1').get(computerId, action) as any
+    return r?.at ?? null
+  }
+
+  /** The lease holder and expiry for a computer, if any (expired ones included). */
+  leaseOf(computerId: string): { holder: string; expires_at: number } | null {
+    return (this.db.query('SELECT holder, expires_at FROM leases WHERE computer_id = ?').get(computerId) as any) ?? null
   }
 
   // ---- leases (cross-process, per computer) -------------------------------

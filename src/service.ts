@@ -14,6 +14,7 @@ import { actorName, opencodeSessionInfo, type Caller } from './identity'
 import { ComputerUnavailable, type Backend, type Transport } from './backend/types'
 import { Vm } from './vm'
 import { backupRoot } from './paths'
+import { archiveRoot, closeBrowsers, exportProfiles, findProfiles, importProfiles, listArchive } from './profiles'
 
 export class NotYours extends Error {}
 export class AdminOnly extends Error {}
@@ -74,6 +75,10 @@ export class Cubicle {
     readonly opts: ServiceOpts,
   ) {
     this.locks = new ComputerLocks(ledger, opts.lockOpts)
+  }
+
+  backendOf(c: Computer) {
+    return this.backend(c)
   }
 
   private backend(c: Computer) {
@@ -208,7 +213,13 @@ export class Cubicle {
     if (!owner) throw new Error('an admin create needs an owner (--owner <agent>)')
     if (caller.kind === 'agent' && opts.owner && opts.owner !== caller.agentId) throw new AdminOnly('agents can only create computers for themselves')
     if (!NAME.test(name)) throw new Error(`bad computer name "${name}"`)
-    if (this.ledger.computers({ owner }).some((c) => c.name === name)) throw new Error(`you already have a computer named "${name}"`)
+    const existing = this.ledger.computers({ owner }).find((c) => c.name === name)
+    if (existing?.state === 'archived') {
+      // An archived computer comes back under the same id: new VM, saved profiles restored.
+      await this.locks.run(existing.id, () => this.unarchive(this.ledger.computer(existing.id)!))
+      return this.ledger.computer(existing.id)!
+    }
+    if (existing) throw new Error(`you already have a computer named "${name}"`)
     const kind = opts.backend ?? this.opts.defaultBackend
     const backend = this.backends[kind]
     if (!backend) throw new Error(`backend ${kind} is not configured`)
@@ -228,6 +239,7 @@ export class Cubicle {
         cua_id: made.handle, cua_uid: made.uid, image: made.image, disk_paths: made.diskPaths,
         state: 'running', chromium_version: chromium, last_used_at: new Date().toISOString(),
       })
+      for (const e of made.events ?? []) this.ledger.log('cubicle', id, e.action, e.detail)
     } catch (e: any) {
       this.ledger.updateComputer(id, { state: 'unavailable', cua_id: row.cua_id ?? vmName })
       this.ledger.log(owner, id, 'create_failed', String(e?.message ?? e).slice(0, 500))
@@ -292,6 +304,7 @@ export class Cubicle {
 
   /** Reconnect to the same VM. Never creates one. */
   private async ensureRunning(c: Computer): Promise<Transport> {
+    if (c.state === 'archived') return this.unarchive(c)
     if (c.state === 'creating') throw new ComputerUnavailable(c, 'it is still being created')
     if (!c.cua_id) throw new ComputerUnavailable(c, 'it has no VM recorded')
     const backend = this.backend(c)
@@ -347,17 +360,107 @@ export class Cubicle {
   }
 
   /** Power off, keeping the disk. */
-  async stop(caller: Caller, ref?: string) {
+  async stop(caller: Caller, ref?: string, opts: { actor?: string; reason?: string } = {}) {
     const c = this.resolve(caller, ref)
     if (caller.kind === 'agent' && c.owner === SHARED) this.takeClaim(caller, c)
     await this.locks.run(c.id, async () => {
-      this.recheck(caller, c)
-      if (c.cua_id) await this.backend(c).stop(c.cua_id, { adopted: c.adopted })
+      const cur = this.recheck(caller, c)
+      if (cur.state === 'archived') return
+      if (cur.cua_id) await this.backend(cur).stop(cur.cua_id, { adopted: cur.adopted })
       this.transports.delete(c.id)
       this.ledger.updateComputer(c.id, { state: 'stopped' })
-      this.ledger.log(actorName(caller), c.id, 'stopped', '')
+      this.ledger.log(opts.actor ?? actorName(caller), c.id, 'stopped', opts.reason ?? '')
     })
     return this.ledger.computer(c.id)!
+  }
+
+  /** The newest saved profile archive of a computer whose file still exists. */
+  latestProfileArchive(computerId: string) {
+    return this.ledger
+      .backups(computerId)
+      .filter((b) => (b.manifest as any).kind === 'profiles' && b.path && existsSync(b.path))
+      .at(-1) ?? null
+  }
+
+  /**
+   * Admin only (the lifecycle sweep): save the computer's browser profiles as
+   * an encrypted archive, then delete its VM and disk. The ledger keeps it as
+   * archived; using or creating it by name later restores it. Shared and
+   * adopted computers are never archived. Nothing is deleted unless the
+   * archive was written and reads back with every profile in it.
+   */
+  async archive(caller: Caller, ref: string, opts: { reason?: string } = {}) {
+    if (caller.kind !== 'admin') throw new AdminOnly('only the owner of this machine can archive computers')
+    const c = this.resolve(caller, ref)
+    if (c.adopted || c.owner === SHARED) throw new AdoptedProtected(`${c.name} (${c.id}) is adopted or shared; it is never archived`)
+    if (c.state === 'archived') return c
+    const backend = this.backend(c)
+    await this.locks.run(c.id, async () => {
+      const cur = this.recheck(caller, c)
+      if (!cur.cua_id) throw new ComputerUnavailable(cur, 'it has no VM recorded')
+      const st = await backend.status(cur.cua_id)
+      if (st.status === 'missing' || st.status === 'unreachable')
+        throw new ComputerUnavailable(cur, st.status === 'missing' ? 'its VM no longer exists, so its profiles cannot be saved' : st.detail)
+      const wasStopped = st.status === 'stopped'
+      let saved: { id: string; path: string } | null = null
+      try {
+        if (wasStopped) await backend.start(cur.cua_id)
+        this.transports.delete(c.id)
+        const t = await backend.connect(cur.cua_id)
+        await closeBrowsers(t)
+        const dirs = await findProfiles(t, cur.profiles.map((p) => p.path))
+        if (dirs.length) {
+          const id = newId('bak')
+          const stamp = new Date(this.now()).toISOString().replace(/[:.]/g, '-')
+          const res = await exportProfiles(t, dirs, join(archiveRoot(), c.id, `${stamp}-${id}.tar.gz.age`))
+          const names = await listArchive(res.path)
+          for (const d of dirs) if (!names.some((n) => n.replace(/\/$/, '') === d || n.startsWith(d + '/'))) throw new Error(`the archive is missing ${d}`)
+          this.ledger.insertBackup({
+            id, computer_id: c.id, path: res.path, created_at: new Date(this.now()).toISOString(), bytes: res.bytes, clone: false,
+            manifest: { kind: 'profiles', reason: opts.reason ?? 'archive', encrypted: 'age', profiles: dirs, cookie_rows: res.cookie_rows, members: names.length, computer: { id: c.id, name: c.name, owner: c.owner, profiles: c.profiles } },
+          })
+          saved = { id, path: res.path }
+        }
+        await backend.stop(cur.cua_id)
+      } catch (e) {
+        if (wasStopped) await backend.stop(cur.cua_id).catch(() => {})
+        this.ledger.log('cubicle', c.id, 'archive_failed', String((e as any)?.message ?? e).slice(0, 500))
+        throw e
+      }
+      await backend.destroy(cur.cua_id)
+      this.transports.delete(c.id)
+      this.ledger.updateComputer(c.id, { state: 'archived', disk_paths: [], cua_id: null, cua_uid: null })
+      this.ledger.log('cubicle', c.id, 'archived', `${cur.cua_id} deleted${opts.reason ? ` (${opts.reason})` : ''}; profiles: ${saved ? saved.path : 'none found'}`)
+    })
+    return this.ledger.computer(c.id)!
+  }
+
+  /** A new VM for an archived computer, with its newest saved profiles put back. Same Cubicle id and owner. */
+  private async unarchive(c: Computer): Promise<Transport> {
+    const backend = this.backend(c)
+    const vmName = `${this.opts.prefix ?? 'cubicle-'}${slug(c.name)}-${randomBytes(2).toString('hex')}`
+    const b = this.latestProfileArchive(c.id)
+    this.ledger.updateComputer(c.id, { state: 'creating' })
+    let made: Awaited<ReturnType<Backend['create']>> | null = null
+    try {
+      made = await backend.create(vmName)
+      const t = await backend.connect(made.handle)
+      if (b) await importProfiles(t, b.path)
+      const chromium = (await t.sh('cat /etc/cubicle/chromium-version 2>/dev/null || true')).trim() || null
+      this.transports.set(c.id, t)
+      this.ledger.updateComputer(c.id, {
+        cua_id: made.handle, cua_uid: made.uid, image: made.image, disk_paths: made.diskPaths, state: 'running',
+        chromium_version: chromium ?? c.chromium_version, last_used_at: new Date(this.now()).toISOString(),
+      })
+      for (const e of made.events ?? []) this.ledger.log('cubicle', c.id, e.action, e.detail)
+      this.ledger.log('cubicle', c.id, 'unarchived', `${made.handle}; profiles from ${b ? b.path : 'nothing saved'}`)
+      return t
+    } catch (e) {
+      if (made) await backend.destroy(made.handle).catch(() => {})
+      this.ledger.updateComputer(c.id, { state: 'archived', cua_id: null, cua_uid: null, disk_paths: [] })
+      this.ledger.log('cubicle', c.id, 'unarchive_failed', String((e as any)?.message ?? e).slice(0, 500))
+      throw e
+    }
   }
 
   /**

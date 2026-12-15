@@ -6,7 +6,10 @@ import { setupComputer } from '../src/computer'
 import { checkEnv, formatChecks } from '../src/preflight'
 import { makeService } from '../src/setup'
 import { ADMIN, issueToken, sessionFromEnv } from '../src/identity'
-import { ledgerJsonPath } from '../src/paths'
+import { cubicleHome, ledgerJsonPath } from '../src/paths'
+import { mkdirSync, rmSync, statSync } from 'node:fs'
+import { Lifecycle, verifyArchive, archiveForeignSpace } from '../src/lifecycle'
+import { CuaTransport } from '../src/backend/cua'
 
 await loadEnv()
 
@@ -50,6 +53,16 @@ cubicle backup <computer> [--leave-stopped]       full-disk backup (stops it for
 cubicle backups [computer]             list backups
 cubicle restore <backup> [--as <name>] [--owner <agent>]
 cubicle events [computer]              audit log
+
+Lifecycle (run by the launchd sweep; see docs/lifecycle.md):
+cubicle sweep [--dry-run] [--only <regex>]        sleep idle computers, archive unused ones, nightly backups
+cubicle archive <computer>             save its browser profiles (encrypted), then delete its VM;
+                                       using its name later restores it
+cubicle archives [computer]            saved profile archives
+cubicle nightly <computer> [--force]   take tonight's off-machine profile archive now
+cubicle archive-verify <backup>        restore an archive into a disposable VM and compare cookie rows
+cubicle archive-space <cua-id>         save a non-Cubicle Space's browser profiles as an archived entry
+cubicle sweep-install                  install the launchd agent that runs the sweep every 15 min
 cubicle ledger                         where the ledger export lives
 
 Stash:
@@ -85,7 +98,7 @@ if (cmd === 'setup') {
   process.exit(0)
 }
 
-const ADMIN_CMDS = ['agent', 'computers', 'create', 'adopt', 'start', 'stop', 'reassign', 'share', 'release', 'erase', 'recreate', 'backup', 'backup-register', 'backups', 'restore', 'events', 'ledger']
+const ADMIN_CMDS = ['agent', 'computers', 'create', 'adopt', 'start', 'stop', 'reassign', 'share', 'release', 'erase', 'recreate', 'backup', 'backup-register', 'backups', 'restore', 'events', 'ledger', 'sweep', 'archive', 'archives', 'nightly', 'archive-verify', 'archive-space', 'sweep-install']
 const list = (s: string | null) => (s ? s.split(',').map((x) => x.trim()).filter(Boolean) : [])
 if (cmd && ADMIN_CMDS.includes(cmd)) {
   const svc = makeService()
@@ -201,6 +214,95 @@ if (cmd && ADMIN_CMDS.includes(cmd)) {
       case 'ledger':
         console.log(ledgerJsonPath())
         break
+      case 'sweep': {
+        const lockDir = `${cubicleHome()}/sweep.lock`
+        // One sweep at a time: an archive or nightly backup can outlast the 15 min interval.
+        try {
+          mkdirSync(lockDir)
+        } catch {
+          const age = Date.now() - statSync(lockDir).mtimeMs
+          if (age < 2 * 3600_000) {
+            console.log('another sweep is running')
+            break
+          }
+        }
+        try {
+          const only = flag('--only')
+          const lc = new Lifecycle(svc, { dryRun: rest.includes('--dry-run'), only: only ? new RegExp(only) : undefined })
+          const out = await lc.sweep()
+          for (const d of out) console.log(`${new Date().toISOString()}  ${d.computer}  ${d.action}  ${d.why}`)
+        } finally {
+          rmSync(lockDir, { recursive: true, force: true })
+        }
+        break
+      }
+      case 'archive': {
+        const c = await svc.archive(ADMIN, a1 ?? die('cubicle archive <computer>'), { reason: 'manual' })
+        const b = svc.latestProfileArchive(c.id)
+        console.log(`archived ${c.name} (${c.id})${b ? `; profiles in ${b.path}` : '; no profiles found'}`)
+        break
+      }
+      case 'archives': {
+        const cid = a1 ? svc.resolve(ADMIN, a1).id : undefined
+        for (const b of svc.ledger.backups(cid).filter((x) => (x.manifest as any).kind === 'profiles')) {
+          const m = b.manifest as any
+          console.log(`${b.id}  ${svc.ledger.computer(b.computer_id)?.name ?? b.computer_id}  ${b.created_at}  ${m.schedule ?? m.reason}  ${b.bytes} bytes  ${m.cookie_rows} cookie rows  ${b.path}`)
+        }
+        break
+      }
+      case 'nightly': {
+        const c = svc.resolve(ADMIN, a1 ?? die('cubicle nightly <computer>'))
+        const out: { computer: string; action: string; why: string }[] = []
+        const lc = new Lifecycle(svc)
+        await lc.nightly(c, (cc, a, w) => { out.push({ computer: cc.name, action: a, why: w }); svc.ledger.log('admin', cc.id, a, w) }, out, { force: rest.includes('--force') })
+        for (const d of out) console.log(`${d.computer}  ${d.action}  ${d.why}`)
+        if (!out.length) console.log('already saved tonight (--force to take another)')
+        break
+      }
+      case 'archive-verify': {
+        const r = await verifyArchive(svc, a1 ?? die('cubicle archive-verify <backup>'), { log: (s) => console.error(s) })
+        console.log(`${r.ok ? 'OK' : 'MISMATCH'}: ${r.rows} cookie rows restored, ${r.expected} when saved (${r.vm}, deleted)`)
+        if (!r.ok) process.exit(1)
+        break
+      }
+      case 'archive-space': {
+        if (!a1) die('cubicle archive-space <cua-id>')
+        const t = new CuaTransport(a1!)
+        const name = flag('--name') ?? a1!.replace(/^local:/, '')
+        const r = await archiveForeignSpace(svc, t, name)
+        console.log(`${name}: ${r.dirs.length} profiles${r.archive ? ` -> ${r.archive.path} (${r.archive.bytes} bytes, ${r.archive.cookie_rows} cookie rows)` : ''}; ledger entry ${r.id} (archived)`)
+        break
+      }
+      case 'sweep-install': {
+        const plist = `${process.env.HOME}/Library/LaunchAgents/com.cubicle.sweep.plist`
+        const bun = process.execPath
+        const script = new URL('./cubicle.ts', import.meta.url).pathname
+        const logf = `${cubicleHome()}/sweep.log`
+        const path = ['/opt/homebrew/bin', `${process.env.HOME}/.local/bin`, `${process.env.HOME}/.bun/bin`, '/usr/local/bin', '/usr/bin', '/bin', '/usr/sbin', '/sbin'].join(':')
+        const xml = `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>com.cubicle.sweep</string>
+  <key>ProgramArguments</key><array><string>${bun}</string><string>${script}</string><string>sweep</string></array>
+  <key>StartInterval</key><integer>900</integer>
+  <key>RunAtLoad</key><true/>
+  <key>LowPriorityIO</key><true/>
+  <key>Nice</key><integer>10</integer>
+  <key>ProcessType</key><string>Background</string>
+  <key>EnvironmentVariables</key><dict><key>PATH</key><string>${path}</string><key>HOME</key><string>${process.env.HOME}</string></dict>
+  <key>StandardOutPath</key><string>${logf}</string>
+  <key>StandardErrorPath</key><string>${logf}</string>
+</dict>
+</plist>
+`
+        await Bun.write(plist, xml)
+        Bun.spawnSync(['launchctl', 'bootout', `gui/${process.getuid!()}/com.cubicle.sweep`])
+        const r = Bun.spawnSync(['launchctl', 'bootstrap', `gui/${process.getuid!()}`, plist])
+        if (r.exitCode !== 0) die(`launchctl bootstrap failed: ${r.stderr.toString()}`)
+        console.log(`installed ${plist}; sweeps every 15 min, log ${logf}`)
+        break
+      }
     }
   } catch (e: any) {
     die(String(e?.message ?? e))

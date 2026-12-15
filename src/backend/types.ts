@@ -15,6 +15,8 @@ export interface Transport {
   screenshot(): Promise<Uint8Array>
   /** URL where a human can see and drive the desktop. */
   viewerUrl(): Promise<string>
+  /** Run a shell command with streaming stdin/stdout (profile archives). */
+  spawn?(cmd: string, stdin?: ReadableStream<Uint8Array>): Bun.Subprocess<any, 'pipe', 'pipe'>
 }
 
 export type BackendStatus =
@@ -23,7 +25,14 @@ export type BackendStatus =
   | { status: 'missing' }
   | { status: 'unreachable'; detail: string }
 
-export type Created = { handle: string; uid: string | null; image: string | null; diskPaths: string[] }
+export type Created = {
+  handle: string
+  uid: string | null
+  image: string | null
+  diskPaths: string[]
+  /** Things provisioning wants in the audit log (e.g. viewer_fix). */
+  events?: { action: string; detail: string }[]
+}
 
 export type BackupResult = {
   path: string
