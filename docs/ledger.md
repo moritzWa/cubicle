@@ -64,10 +64,12 @@ Fields:
 | `cua_id` | The Cua sandbox ref. Changes when a computer is restored onto a new VM. |
 | `cua_uid` | Identity of that exact VM: the Cua daemon's `created_at` plus the image digest. If a different VM ever appears under the same `cua_id`, Cubicle refuses to use it. |
 | `backend` | `cua-qemu` (default), `e2b`, or `fake` in tests. |
-| `owner` | Agent id. `opencode:<session id>` or `claude:<session id>` for identities issued from a harness session, otherwise the name given to `cubicle agent token --name`. |
+| `owner` | Agent id. `opencode:<session id>` or `claude:<session id>` for identities issued from a harness session, otherwise the name given to `cubicle agent token --name`. `unassigned` means no agent can see it (adopted computers start this way). |
 | `state` | `creating`, `running`, `stopped`, `unavailable` (VM missing or unreachable), `erased`. Erased computers stay in the export with empty `disk_paths` so their backups remain findable. |
 | `profiles` | Browser profiles on the computer. `sites`/`accounts` are labels only; never secrets. |
 | `disk_paths` | Host directories holding the VM's disk. Sum their sizes for disk use. The directory's `disk.qcow2` is an overlay on a shared base image in `~/.cua/vmm/qemu/_golden`, which is not counted here. |
+| `adopted` | `true` for a VM registered with `cubicle adopt` rather than created by Cubicle. |
+| `protected` | Why erase and recreate refuse this computer, or `null`. Adopted computers need `--force-adopted`. |
 | `backups` | Full-disk backups. `bytes` is the logical size; with `clone: true` the copy shares blocks with the source on the same APFS volume, so it costs far less real space until the VM diverges. |
 
 New fields may be added within version 1. A breaking change bumps `version`.
@@ -76,5 +78,5 @@ New fields may be added within version 1. A breaking change bumps `version`.
 
 `agents` (id, label, session_key, token, created_at), `computers`, `backups`,
 `leases` (per-computer lock between processes) and `events` (audit log:
-created, started, stopped, reassigned, erased, backup, restored). Read the
+created, adopted, started, stopped, reassigned, erased, backup, restored). Read the
 audit log with `cubicle events [computer]`.

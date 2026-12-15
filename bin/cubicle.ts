@@ -38,6 +38,11 @@ cubicle stop <computer>                shut down, keeping the disk
 cubicle reassign <computer> <agent>    give a computer to another agent
 cubicle erase <computer> --confirm <computer>     delete the VM and its disk (backups stay)
 cubicle recreate <computer> --confirm <computer>  new VM, same disk (backup, erase, restore)
+cubicle adopt <cua-id> --name <name> [--profile <guest path>] [--profile-name <n>] [--sites a,b] [--owner <agent>]
+                                       register an existing VM as it is; unassigned (no agent
+                                       sees it) until reassigned; erase/recreate then need
+                                       --force-adopted
+cubicle backup-register <computer> <dir>          record a backup made outside Cubicle
 cubicle backup <computer> [--leave-stopped]       full-disk backup (stops it for consistency)
 cubicle backups [computer]             list backups
 cubicle restore <backup> [--as <name>] [--owner <agent>]
@@ -58,7 +63,7 @@ const flag = (f: string) => {
   const i = rest.indexOf(f)
   return i === -1 ? null : (rest[i + 1] ?? '')
 }
-const VALUE_FLAGS = new Set(['--name', '--owner', '--confirm', '--as', '--file', '--value', '--note', '--rm'])
+const VALUE_FLAGS = new Set(['--name', '--owner', '--confirm', '--as', '--file', '--value', '--note', '--rm', '--profile', '--profile-name', '--sites', '--accounts'])
 const positional = rest.filter((a, i) => !a.startsWith('--') && !(i > 0 && VALUE_FLAGS.has(rest[i - 1]!)))
 const die = (msg: string): never => {
   console.error(msg)
@@ -77,7 +82,8 @@ if (cmd === 'setup') {
   process.exit(0)
 }
 
-const ADMIN_CMDS = ['agent', 'computers', 'create', 'start', 'stop', 'reassign', 'erase', 'recreate', 'backup', 'backups', 'restore', 'events', 'ledger']
+const ADMIN_CMDS = ['agent', 'computers', 'create', 'adopt', 'start', 'stop', 'reassign', 'erase', 'recreate', 'backup', 'backup-register', 'backups', 'restore', 'events', 'ledger']
+const list = (s: string | null) => (s ? s.split(',').map((x) => x.trim()).filter(Boolean) : [])
 if (cmd && ADMIN_CMDS.includes(cmd)) {
   const svc = makeService()
   const [a1, a2] = positional
@@ -97,7 +103,7 @@ if (cmd && ADMIN_CMDS.includes(cmd)) {
         const rows = svc.list(ADMIN)
         if (!rows.length) console.log('no computers')
         for (const c of rows)
-          console.log(`${c.id}  ${c.name.padEnd(16)} ${c.state.padEnd(11)} owner=${c.owner}  ${c.cua_id ?? '-'}  profiles=${c.profiles.map((p) => p.name).join(',') || '-'}`)
+          console.log(`${c.id}  ${c.name.padEnd(16)} ${c.state.padEnd(11)} owner=${c.owner}  ${c.cua_id ?? '-'}  profiles=${c.profiles.map((p) => p.name).join(',') || '-'}${c.adopted ? '  adopted (protected)' : ''}`)
         break
       }
       case 'create': {
@@ -106,6 +112,26 @@ if (cmd && ADMIN_CMDS.includes(cmd)) {
         if (!svc.ledger.agent(owner)) die(`no agent ${owner}; the agent runs \`cubicle agent token\` first`)
         const c = await svc.create(ADMIN, a1!, { owner })
         console.log(`created ${c.name} (${c.id}) on ${c.cua_id} for ${owner}`)
+        break
+      }
+      case 'adopt': {
+        if (!a1) die('cubicle adopt <cua-id> --name <name> [--profile <guest path>] [--sites a,b]')
+        const name = flag('--name') ?? die('--name <name> is required')
+        const profilePath = flag('--profile')
+        const c = await svc.adopt(ADMIN, a1!, {
+          name: name!,
+          owner: flag('--owner') ?? undefined,
+          profile: profilePath
+            ? { name: flag('--profile-name') ?? undefined, path: profilePath, sites: list(flag('--sites')), accounts: list(flag('--accounts')) }
+            : undefined,
+        })
+        console.log(`adopted ${c.cua_id} as ${c.name} (${c.id}), ${c.state}, owner ${c.owner}${c.owner === 'unassigned' ? ' (no agent can see it; cubicle reassign to hand it over)' : ''}`)
+        break
+      }
+      case 'backup-register': {
+        if (!a1 || !a2) die('cubicle backup-register <computer> <dir>')
+        const b = svc.registerBackup(ADMIN, a1!, a2!, rest.includes('--clone') ? { clone: true } : {})
+        console.log(`${b.id}  ${b.path}  ${(b.bytes / 1024 ** 3).toFixed(2)} GiB logical`)
         break
       }
       case 'start':
@@ -122,13 +148,13 @@ if (cmd && ADMIN_CMDS.includes(cmd)) {
       }
       case 'erase': {
         if (!a1) die('cubicle erase <computer> --confirm <computer>')
-        await svc.erase(ADMIN, a1!, flag('--confirm') ?? '')
+        await svc.erase(ADMIN, a1!, flag('--confirm') ?? '', { forceAdopted: rest.includes('--force-adopted') })
         console.log(`erased ${a1}; its backups are kept (cubicle backups)`)
         break
       }
       case 'recreate': {
         if (!a1) die('cubicle recreate <computer> --confirm <computer>')
-        const c = await svc.recreate(ADMIN, a1!, flag('--confirm') ?? '')
+        const c = await svc.recreate(ADMIN, a1!, flag('--confirm') ?? '', { forceAdopted: rest.includes('--force-adopted') })
         console.log(`recreated ${c.name} on ${c.cua_id}`)
         break
       }

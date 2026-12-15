@@ -6,8 +6,9 @@
  * from an explicit create; disks are only deleted by a confirmed erase.
  */
 import { randomBytes } from 'node:crypto'
-import { join } from 'node:path'
-import { Ledger, newId, type Computer, type Profile } from './ledger'
+import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs'
+import { join, resolve as resolvePath } from 'node:path'
+import { Ledger, newId, UNASSIGNED, type Computer, type Profile } from './ledger'
 import { ComputerLocks } from './locks'
 import { actorName, type Caller } from './identity'
 import { ComputerUnavailable, type Backend, type Transport } from './backend/types'
@@ -16,6 +17,18 @@ import { backupRoot } from './paths'
 
 export class NotYours extends Error {}
 export class AdminOnly extends Error {}
+export class AdoptedProtected extends Error {}
+
+export type AdoptOpts = {
+  name: string
+  /** Defaults to UNASSIGNED: no agent sees it until `cubicle reassign`. */
+  owner?: string
+  backend?: string
+  profile?: { name?: string; path: string; sites?: string[]; accounts?: string[] }
+}
+
+const dirBytes = (p: string): number =>
+  statSync(p).isDirectory() ? readdirSync(p).reduce((n, f) => n + dirBytes(join(p, f)), 0) : statSync(p).size
 
 export type ServiceOpts = {
   defaultBackend: string
@@ -113,6 +126,42 @@ export class Cubicle {
     return this.ledger.computer(id)!
   }
 
+  /**
+   * Admin only: register a VM Cubicle did not make, as it is. Reads its state
+   * and identity; never starts, stops, renames, recreates or writes to it.
+   * The computer is marked adopted, so erase and recreate refuse it unless
+   * forceAdopted is passed.
+   */
+  async adopt(caller: Caller, cuaId: string, opts: AdoptOpts): Promise<Computer> {
+    if (caller.kind !== 'admin') throw new AdminOnly('only the owner of this machine can adopt a VM (cubicle adopt)')
+    const owner = opts.owner ?? UNASSIGNED
+    if (owner !== UNASSIGNED && !this.ledger.agent(owner)) throw new Error(`no agent ${owner}; leave --owner off to keep it unassigned`)
+    if (!NAME.test(opts.name)) throw new Error(`bad computer name "${opts.name}"`)
+    if (this.ledger.computers({ owner }).some((c) => c.name === opts.name)) throw new Error(`${owner} already has a computer named "${opts.name}"`)
+    const kind = opts.backend ?? this.opts.defaultBackend
+    const backend = this.backends[kind]
+    if (!backend?.inspect) throw new Error(`backend ${kind} cannot adopt existing VMs`)
+    const taken = this.ledger.computers().find((c) => c.cua_id === cuaId || c.cua_id === `local:${cuaId}` || `local:${c.cua_id}` === cuaId)
+    if (taken) throw new Error(`${cuaId} is already in the ledger as ${taken.name} (${taken.id})`)
+    const seen = await backend.inspect(cuaId)
+    if (seen.status.status === 'missing') throw new Error(`no VM ${cuaId}`)
+    const handle = kind === 'cua-qemu' && !cuaId.includes(':') ? `local:${cuaId}` : cuaId
+    const profiles: Profile[] = opts.profile
+      ? [{
+          name: opts.profile.name ?? 'default',
+          path: opts.profile.path,
+          sites: [...new Set(opts.profile.sites ?? [])],
+          accounts: [...new Set(opts.profile.accounts ?? [])],
+          last_verified_login: null,
+        }]
+      : []
+    return this.ledger.insertComputer({
+      id: newId('cmp'), name: opts.name, owner, backend: kind, cua_id: handle, cua_uid: seen.uid,
+      state: seen.status.status === 'running' ? 'running' : seen.status.status === 'stopped' ? 'stopped' : 'unavailable',
+      image: seen.image, chromium_version: null, profiles, disk_paths: seen.diskPaths, adopted: true,
+    })
+  }
+
   /** Run fn on the caller's computer, serialized per computer, starting it if stopped. */
   async use<T>(caller: Caller, ref: string | undefined, fn: (vm: Vm, c: Computer) => Promise<T>): Promise<T> {
     const c = this.resolve(caller, ref)
@@ -174,7 +223,7 @@ export class Cubicle {
     const c = this.resolve(caller, ref)
     await this.locks.run(c.id, async () => {
       this.recheck(caller, c)
-      if (c.cua_id) await this.backend(c).stop(c.cua_id)
+      if (c.cua_id) await this.backend(c).stop(c.cua_id, { adopted: c.adopted })
       this.transports.delete(c.id)
       this.ledger.updateComputer(c.id, { state: 'stopped' })
       this.ledger.log(actorName(caller), c.id, 'stopped', '')
@@ -182,14 +231,20 @@ export class Cubicle {
     return this.ledger.computer(c.id)!
   }
 
-  /** Deletes the VM and its disk. Backups are kept. confirm must repeat the computer's id or name. */
-  async erase(caller: Caller, ref: string, confirm: string) {
+  /**
+   * Deletes the VM and its disk. Backups are kept. confirm must repeat the
+   * computer's id or name. An adopted computer also needs forceAdopted, which
+   * only the admin can pass.
+   */
+  async erase(caller: Caller, ref: string, confirm: string, opts: { forceAdopted?: boolean } = {}) {
     const c = this.resolve(caller, ref)
+    if (c.adopted && !(opts.forceAdopted && caller.kind === 'admin'))
+      throw new AdoptedProtected(`${c.name} (${c.id}) is an adopted VM (${c.cua_id}); erase refuses it without --force-adopted`)
     if (confirm !== c.id && confirm !== c.name)
       throw new Error(`erase deletes ${c.name} (${c.id}) and its disk for good; repeat its id or name to confirm`)
     await this.locks.run(c.id, async () => {
       this.recheck(caller, c)
-      if (c.cua_id) await this.backend(c).destroy(c.cua_id)
+      if (c.cua_id) await this.backend(c).destroy(c.cua_id, { adopted: c.adopted })
       this.transports.delete(c.id)
       this.ledger.updateComputer(c.id, { state: 'erased', disk_paths: [] })
       this.ledger.log(actorName(caller), c.id, 'erased', c.cua_id ?? '')
@@ -199,7 +254,7 @@ export class Cubicle {
   /** Manual ownership change. Admin only: there is deliberately no MCP tool for this. */
   reassign(caller: Caller, ref: string, toAgent: string) {
     if (caller.kind !== 'admin') throw new AdminOnly('only the owner of this machine can reassign computers (cubicle reassign)')
-    if (!this.ledger.agent(toAgent)) throw new Error(`no agent ${toAgent}; known: ${this.ledger.agents().map((a) => a.id).join(', ')}`)
+    if (toAgent !== UNASSIGNED && !this.ledger.agent(toAgent)) throw new Error(`no agent ${toAgent}; known: ${this.ledger.agents().map((a) => a.id).join(', ')}`)
     const c = this.resolve(caller, ref)
     this.ledger.reassign(c.id, toAgent)
     return this.ledger.computer(c.id)!
@@ -238,14 +293,14 @@ export class Cubicle {
         throw new ComputerUnavailable(c, st.status === 'missing' ? 'its VM no longer exists' : st.detail)
       const wasRunning = st.status === 'running'
       if (wasRunning) {
-        await backend.stop(c.cua_id)
+        await backend.stop(c.cua_id, { adopted: c.adopted })
         this.transports.delete(c.id)
         this.ledger.updateComputer(c.id, { state: 'stopped' })
       }
       const id = newId('bak')
       const stamp = new Date().toISOString().replace(/[:.]/g, '-')
       try {
-        const res = await backend.backup!(c.cua_id, join(backupRoot(), c.id, `${stamp}-${id}`))
+        const res = await backend.backup!(c.cua_id, join(backupRoot(), c.id, `${stamp}-${id}`), { adopted: c.adopted })
         const b = { id, computer_id: c.id, path: res.path, created_at: new Date().toISOString(), bytes: res.bytes, clone: res.clone, manifest: { ...res.manifest, computer: { id: c.id, name: c.name, owner: c.owner, profiles: c.profiles } } }
         this.ledger.insertBackup(b)
         return b
@@ -256,6 +311,27 @@ export class Cubicle {
         }
       }
     })
+  }
+
+  /**
+   * Admin only: record a backup made outside Cubicle (for example a copy taken
+   * before adopting a VM). Uses the directory's manifest.json when it has one.
+   */
+  registerBackup(caller: Caller, ref: string, dir: string, opts: { clone?: boolean } = {}) {
+    if (caller.kind !== 'admin') throw new AdminOnly('only the owner of this machine can register backups')
+    const c = this.resolve(caller, ref)
+    const path = resolvePath(dir)
+    if (!existsSync(path) || !statSync(path).isDirectory()) throw new Error(`no backup directory ${path}`)
+    if (this.ledger.backups(c.id).some((b) => b.path === path)) throw new Error(`${path} is already registered`)
+    const mf = join(path, 'manifest.json')
+    const manifest = existsSync(mf) ? JSON.parse(readFileSync(mf, 'utf8')) : { external: true }
+    const b = {
+      id: newId('bak'), computer_id: c.id, path, created_at: manifest.created_at ?? statSync(path).birthtime.toISOString(),
+      bytes: Number(manifest.bytes ?? dirBytes(path)), clone: opts.clone ?? !!manifest.clone,
+      manifest: { ...manifest, registered: true, computer: { id: c.id, name: c.name, owner: c.owner, profiles: c.profiles } },
+    }
+    this.ledger.insertBackup(b)
+    return b
   }
 
   /**
@@ -296,12 +372,14 @@ export class Cubicle {
   }
 
   /** Admin only: replace the compute, keep the data. Backup, delete the VM, restore into the same Cubicle id. */
-  async recreate(caller: Caller, ref: string, confirm: string) {
+  async recreate(caller: Caller, ref: string, confirm: string, opts: { forceAdopted?: boolean } = {}) {
     if (caller.kind !== 'admin') throw new AdminOnly('only the owner of this machine can recreate computers')
     const c = this.resolve(caller, ref)
+    if (c.adopted && !opts.forceAdopted)
+      throw new AdoptedProtected(`${c.name} (${c.id}) is an adopted VM (${c.cua_id}); recreate refuses it without --force-adopted`)
     if (confirm !== c.id && confirm !== c.name) throw new Error(`recreate replaces the VM of ${c.name}; repeat its id or name to confirm`)
     const b = await this.backup(caller, c.id, { leaveStopped: true })
-    await this.erase(caller, c.id, c.id)
+    await this.erase(caller, c.id, c.id, opts)
     return this.restore(caller, b.id)
   }
 }

@@ -1,5 +1,5 @@
 /** In-memory backend for tests. Hooks let a test hold an operation open to prove overlap or serialization. */
-import type { Backend, BackendStatus, Created, Transport } from './types'
+import type { Backend, BackendStatus, Created, Inspected, Transport } from './types'
 
 type FakeVm = { state: 'running' | 'stopped'; uid: string; files: Map<string, string>; log: string[] }
 
@@ -73,6 +73,19 @@ export class FakeBackend implements Backend {
   async destroy(handle: string) {
     this.calls.push(`destroy ${handle}`)
     this.vms.delete(handle)
+  }
+
+  /** A VM that exists without Cubicle having made it, as `cubicle adopt` finds them. */
+  addExisting(handle: string, state: 'running' | 'stopped' = 'stopped') {
+    this.vms.set(handle, { state, uid: `uid-${++this.n}`, files: new Map(), log: [] })
+    return this.vms.get(handle)!
+  }
+
+  async inspect(handle: string): Promise<Inspected> {
+    this.calls.push(`inspect ${handle}`)
+    const status = await this.status(handle)
+    const vm = this.vms.get(handle)
+    return { status, uid: vm?.uid ?? null, image: vm ? 'fake-image' : null, diskPaths: vm ? [`/fake/${handle}`] : [] }
   }
 
   async diskPaths(handle: string) {

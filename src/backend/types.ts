@@ -32,6 +32,11 @@ export type BackupResult = {
   manifest: Record<string, unknown>
 }
 
+/** Adopted VMs were not made by Cubicle; backends that guard by name let these through. */
+export type VmOpts = { adopted?: boolean }
+
+export type Inspected = { status: BackendStatus; uid: string | null; image: string | null; diskPaths: string[] }
+
 export interface Backend {
   readonly kind: string
   /** Make a new computer. Only ever called from an explicit create. */
@@ -40,13 +45,15 @@ export interface Backend {
   /** Boot the same computer from its own disk. */
   start(handle: string): Promise<void>
   /** Shut down, keeping the disk. */
-  stop(handle: string): Promise<void>
+  stop(handle: string, opts?: VmOpts): Promise<void>
   connect(handle: string): Promise<Transport>
   /** Deletes the computer and its disk. Only the confirmed erase path calls this. */
-  destroy(handle: string): Promise<void>
+  destroy(handle: string, opts?: VmOpts): Promise<void>
   diskPaths(handle: string): Promise<string[]>
   /** Full-disk backup of a stopped computer into dir. */
-  backup?(handle: string, dir: string): Promise<BackupResult>
+  backup?(handle: string, dir: string, opts?: VmOpts): Promise<BackupResult>
+  /** Read-only look at an existing VM for `cubicle adopt`: never starts, stops or writes to it. */
+  inspect?(handle: string): Promise<Inspected>
   /** Create a computer named name from a backup directory. */
   restore?(dir: string, name: string): Promise<Created>
 }

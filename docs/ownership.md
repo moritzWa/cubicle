@@ -18,6 +18,26 @@ serialized: an in-process queue per computer, plus a lease row in the ledger so
 two server processes (or the CLI) never interleave on the same VM. A crashed
 holder's lease expires after five minutes.
 
+## Adopted computers
+
+`cubicle adopt <cua-id> --name <name> [--profile <guest path>] [--sites a,b]`
+registers a VM Cubicle did not make (for example one holding a signed-in
+browser profile) exactly as it is. It reads the VM's state and identity and
+never starts, stops, renames, recreates or writes to it. There is no MCP tool
+for it.
+
+- Adopted computers start out owned by `unassigned`. No agent identity can
+  have that name, so no agent can list, resolve or use the computer until
+  `cubicle reassign <computer> <agent>` hands it over (and
+  `cubicle reassign <computer> unassigned` takes it back).
+- `erase` and `recreate` refuse an adopted computer unless the admin adds
+  `--force-adopted`. Agents can never pass it.
+- The Cua backend's name guard (`cubicle-*`) still applies to everything
+  Cubicle creates; only adopted computers are let through it, and only for
+  stop, backup and a forced erase.
+- `cubicle backup-register <computer> <dir>` records a backup made outside
+  Cubicle, such as the copy taken before adopting.
+
 ## How an agent proves who it is
 
 MCP server processes are often shared: OpenCode runs one MCP server per

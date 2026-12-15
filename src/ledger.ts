@@ -11,6 +11,9 @@ import { chmodSync, closeSync, fsyncSync, openSync, renameSync, writeSync } from
 import { randomBytes } from 'node:crypto'
 import { ensureHome, ledgerDbPath, ledgerJsonPath } from './paths'
 
+/** Owner of computers no agent may see, until `cubicle reassign` gives them to one. */
+export const UNASSIGNED = 'unassigned'
+
 export type ComputerState = 'creating' | 'running' | 'stopped' | 'unavailable' | 'erased'
 
 export type Profile = {
@@ -35,6 +38,8 @@ export type Computer = {
   chromium_version: string | null
   profiles: Profile[]
   disk_paths: string[]
+  /** An existing VM registered with `cubicle adopt`: protected from erase and recreate. */
+  adopted: boolean
 }
 
 export type Agent = { id: string; label: string; session_key: string | null; created_at: string }
@@ -75,7 +80,8 @@ CREATE TABLE IF NOT EXISTS computers (
   image TEXT,
   chromium_version TEXT,
   profiles TEXT NOT NULL DEFAULT '[]',
-  disk_paths TEXT NOT NULL DEFAULT '[]'
+  disk_paths TEXT NOT NULL DEFAULT '[]',
+  adopted INTEGER NOT NULL DEFAULT 0
 );
 CREATE UNIQUE INDEX IF NOT EXISTS computers_owner_name ON computers(owner, name) WHERE state != 'erased';
 CREATE TABLE IF NOT EXISTS backups (
@@ -106,6 +112,7 @@ const rowToComputer = (r: any): Computer => ({
   ...r,
   profiles: JSON.parse(r.profiles),
   disk_paths: JSON.parse(r.disk_paths),
+  adopted: !!r.adopted,
 })
 
 export class Ledger {
@@ -133,7 +140,11 @@ export class Ledger {
       }
     }
     this.db.exec('PRAGMA synchronous = FULL')
-    this.write(() => this.db.exec(SCHEMA), false)
+    this.write(() => {
+      this.db.exec(SCHEMA)
+      const cols = (this.db.query('PRAGMA table_info(computers)').all() as any[]).map((c) => c.name)
+      if (!cols.includes('adopted')) this.db.exec('ALTER TABLE computers ADD COLUMN adopted INTEGER NOT NULL DEFAULT 0')
+    }, false)
   }
 
   close() {
@@ -202,19 +213,22 @@ export class Ledger {
     return (this.db.query(sql).all(...args) as any[]).map(rowToComputer)
   }
 
-  insertComputer(c: Omit<Computer, 'created_at' | 'last_used_at'> & { created_at?: string }): Computer {
+  insertComputer(
+    c: Omit<Computer, 'created_at' | 'last_used_at' | 'adopted'> & { created_at?: string; adopted?: boolean },
+  ): Computer {
     return this.write(() => {
-      const full: Computer = { ...c, created_at: c.created_at ?? now(), last_used_at: null }
+      const full: Computer = { ...c, adopted: !!c.adopted, created_at: c.created_at ?? now(), last_used_at: null }
       this.db
         .query(
-          `INSERT INTO computers (id, name, owner, backend, cua_id, cua_uid, state, created_at, last_used_at, image, chromium_version, profiles, disk_paths)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          `INSERT INTO computers (id, name, owner, backend, cua_id, cua_uid, state, created_at, last_used_at, image, chromium_version, profiles, disk_paths, adopted)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           full.id, full.name, full.owner, full.backend, full.cua_id, full.cua_uid, full.state, full.created_at,
           full.last_used_at, full.image, full.chromium_version, JSON.stringify(full.profiles), JSON.stringify(full.disk_paths),
+          full.adopted ? 1 : 0,
         )
-      this.logLocked(c.owner, c.id, 'created', c.name)
+      this.logLocked(full.adopted ? 'admin' : c.owner, c.id, full.adopted ? 'adopted' : 'created', full.adopted ? `${c.name} <- ${c.cua_id}` : c.name)
       return full
     })
   }
@@ -225,6 +239,7 @@ export class Ledger {
     const sets = keys.map((k) => `${k} = ?`).join(', ')
     const vals = keys.map((k) => {
       const v = (patch as any)[k]
+      if (k === 'adopted') return v ? 1 : 0
       return k === 'profiles' || k === 'disk_paths' ? JSON.stringify(v) : v
     })
     this.write(() => this.db.query(`UPDATE computers SET ${sets} WHERE id = ?`).run(...vals, id))
@@ -312,7 +327,7 @@ export class Ledger {
         cua_uid: c.cua_uid,
         backend: c.backend,
         owner: c.owner,
-        owner_label: this.agent(c.owner)?.label ?? null,
+        owner_label: c.owner === UNASSIGNED ? 'unassigned (admin only, no agent can see it)' : (this.agent(c.owner)?.label ?? null),
         state: c.state,
         created_at: c.created_at,
         last_used_at: c.last_used_at,
@@ -320,6 +335,8 @@ export class Ledger {
         chromium_version: c.chromium_version,
         profiles: c.profiles,
         disk_paths: c.state === 'erased' ? [] : c.disk_paths,
+        adopted: c.adopted,
+        protected: c.adopted ? 'adopted: erase and recreate need --force-adopted' : null,
         backups: backups
           .filter((b) => b.computer_id === c.id)
           .map((b) => ({ id: b.id, path: b.path, created_at: b.created_at, bytes: b.bytes, clone: b.clone })),

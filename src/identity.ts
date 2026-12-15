@@ -13,7 +13,7 @@
  * comes from the tool call (agent_token) or, for a server dedicated to one
  * agent, from CUBICLE_AGENT_TOKEN in that server's environment.
  */
-import type { Ledger } from './ledger'
+import { UNASSIGNED, type Ledger } from './ledger'
 
 export type Caller = { kind: 'agent'; agentId: string } | { kind: 'admin' }
 
@@ -29,11 +29,13 @@ export function sessionFromEnv(env = process.env): { id: string; key: string } |
 }
 
 const NAME = /^[a-zA-Z0-9][a-zA-Z0-9:._-]{0,127}$/
+const RESERVED = new RegExp(`^(${UNASSIGNED}|admin)(:|$)`, 'i')
 
 /** Issue (or return the existing) token for this session, or for an explicitly named agent. */
 export function issueToken(ledger: Ledger, opts: { name?: string; label?: string; env?: NodeJS.ProcessEnv } = {}) {
   if (opts.name) {
     if (!NAME.test(opts.name)) throw new IdentityError(`bad agent name "${opts.name}"`)
+    if (RESERVED.test(opts.name)) throw new IdentityError(`"${opts.name}" is reserved for computers no agent owns`)
     return ledger.issueAgent(opts.name, opts.label ?? opts.name, null)
   }
   const s = sessionFromEnv(opts.env)

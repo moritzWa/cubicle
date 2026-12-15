@@ -5,13 +5,15 @@
  *
  * Safety: this backend only ever creates, stops, erases or backs up sandboxes
  * whose name starts with CUBICLE_CUA_PREFIX (default "cubicle-"), so it cannot
- * touch Spaces that Cubicle did not create.
+ * touch Spaces that Cubicle did not create. The one exception is a VM the owner
+ * registered with `cubicle adopt`: the service passes { adopted: true } for it,
+ * and creating under a foreign name is still refused.
  */
 import { dirname } from 'node:path'
 import { tmpdir } from 'node:os'
 import { randomBytes } from 'node:crypto'
 import { existsSync, readFileSync } from 'node:fs'
-import type { Backend, BackendStatus, BackupResult, Created, Transport } from './types'
+import type { Backend, BackendStatus, BackupResult, Created, Inspected, Transport, VmOpts } from './types'
 import { provisionCua, installAgents } from './provision-cua'
 import { backupQemuDisk, restoreQemuDisk } from '../backup'
 
@@ -56,7 +58,8 @@ export class CuaError extends Error {
 const ref = (handle: string) => (handle.includes(':') ? handle : `local:${handle}`)
 const bare = (handle: string) => handle.replace(/^local:/, '')
 
-function assertOurs(handle: string) {
+function assertOurs(handle: string, opts: VmOpts = {}) {
+  if (opts.adopted) return
   if (!bare(handle).startsWith(cuaPrefix()))
     throw new Error(`refusing to touch ${handle}: Cubicle only manages sandboxes named ${cuaPrefix()}*`)
 }
@@ -167,12 +170,14 @@ export class CuaBackend implements Backend {
   }
 
   /** Close browsers gracefully and sync, so the disk is consistent, then power off. */
-  async stop(handle: string) {
-    assertOurs(handle)
+  async stop(handle: string, opts: VmOpts = {}) {
+    assertOurs(handle, opts)
     const st = await this.status(handle)
     if (st.status === 'running') {
       const t = new CuaTransport(handle)
-      await t.sh('cubicle-browser stop-all >/dev/null 2>&1; sync', 60_000)
+      // An adopted VM may run a browser Cubicle did not launch; ask it to quit so its profile is flushed.
+      const quit = opts.adopted ? "pkill -TERM -f '/chrom(e|ium)' 2>/dev/null; sleep 3; " : ''
+      await t.sh(`cubicle-browser stop-all >/dev/null 2>&1; ${quit}sync`, 60_000)
     }
     if (st.status !== 'missing') await cuaJson(['spaces', 'stop', ref(handle)], 120_000)
   }
@@ -183,8 +188,8 @@ export class CuaBackend implements Backend {
     return t
   }
 
-  async destroy(handle: string) {
-    assertOurs(handle)
+  async destroy(handle: string, opts: VmOpts = {}) {
+    assertOurs(handle, opts)
     const r = await run(['sandbox', 'rm', ref(handle), '--force'], { timeoutMs: 120_000 })
     if (r.code !== 0 && !/not found/i.test(r.stderr)) throw new Error(`cua rm failed: ${r.stderr.trim()}`)
   }
@@ -200,8 +205,15 @@ export class CuaBackend implements Backend {
     return dir ? [dir] : []
   }
 
-  async backup(handle: string, dir: string): Promise<BackupResult> {
-    assertOurs(handle)
+  async inspect(handle: string): Promise<Inspected> {
+    const status = await this.status(handle)
+    const rec = sandboxRecord(handle)
+    if (status.status !== 'missing' && !rec?.bulk) throw new Error(`${handle} is not a local QEMU VM with its own disk; only those can be adopted`)
+    return { status, uid: cuaUid(handle), image: rec?.image_info?.pinned_ref ?? null, diskPaths: await this.diskPaths(handle) }
+  }
+
+  async backup(handle: string, dir: string, opts: VmOpts = {}): Promise<BackupResult> {
+    assertOurs(handle, opts)
     const st = await this.status(handle)
     if (st.status !== 'stopped') throw new Error(`${handle} must be stopped for a consistent backup (it is ${st.status})`)
     const vmDir = this.vmDir(handle)
