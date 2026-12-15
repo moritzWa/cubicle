@@ -20,7 +20,7 @@
  */
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
-import type { Vm } from '../src/vm'
+import type { E2bVm as Vm } from '../src/backend/e2b'
 import { getComputer } from '../src/computer'
 import { getField, resolveItem } from '../src/broker'
 

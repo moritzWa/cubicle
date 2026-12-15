@@ -1,0 +1,144 @@
+#!/usr/bin/env bash
+# cubicle-browser: the only way Cubicle starts a browser inside a computer.
+#
+# Every browser runs on a named persistent profile under ~/.cubicle/profiles,
+# one Chromium instance per profile, never a throwaway profile. Cookies are
+# stored with --password-store=basic so they decrypt after a restore onto a
+# different VM (no keyring to unlock). See docs/browser-profiles.md.
+#
+#   cubicle-browser version
+#   cubicle-browser start <profile> [url]   start the profile's Chromium (or reuse it) and open url
+#   cubicle-browser stop <profile>          close its windows so Chromium quits cleanly and flushes cookies
+#   cubicle-browser stop-all
+#   cubicle-browser status                  running profiles, one per line
+#   cubicle-browser path <profile>
+#   cubicle-browser dump <profile> <url>    headless --dump-dom on the profile (checks only; profile must be closed)
+set -u
+VERSION=5
+ROOT="${CUBICLE_PROFILES:-$HOME/.cubicle/profiles}"
+CHROMIUM="${CUBICLE_CHROMIUM:-/usr/bin/chromium}"
+PINNED_FILE=/etc/cubicle/chromium-version
+export DISPLAY="${DISPLAY:-:1}"
+
+die() { echo "cubicle-browser: $*" >&2; exit 1; }
+
+profile_dir() {
+  [[ "${1:-}" =~ ^[a-z0-9][a-z0-9_-]{0,62}$ ]] || die "bad profile name '${1:-}' (lowercase letters, digits, - and _)"
+  echo "$ROOT/$1"
+}
+
+# PID of the main (browser) process using this profile dir, if any.
+main_pid() {
+  local dir="$1"
+  ps -eo pid=,args= | awk -v d="--user-data-dir=$dir" '
+    index($0, d) && $0 !~ /--type=/ {
+      n = split($0, a, " "); for (i = 2; i <= n; i++) if (a[i] == d) { print $1; exit }
+    }'
+}
+
+check_pin() {
+  [ -f "$PINNED_FILE" ] || return 0
+  local want have
+  want=$(cat "$PINNED_FILE")
+  have=$("$CHROMIUM" --version 2>/dev/null | awk '{print $2}')
+  if [ "$want" != "$have" ] && [ -z "${CUBICLE_ALLOW_CHROMIUM_DRIFT:-}" ]; then
+    die "Chromium is $have but this computer is pinned to $want; profiles can break across versions. Set CUBICLE_ALLOW_CHROMIUM_DRIFT=1 to override."
+  fi
+}
+
+# A lock left by a crash, a hard stop or another hostname (a restored VM gets a
+# new hostname) makes Chromium refuse the profile. Only remove it when no
+# process of ours is using the profile.
+clear_stale_lock() {
+  local dir="$1"
+  [ -n "$(main_pid "$dir")" ] && return 0
+  if [ -L "$dir/SingletonLock" ] || [ -e "$dir/SingletonLock" ]; then
+    echo "cubicle-browser: removing stale lock $(readlink "$dir/SingletonLock" 2>/dev/null)" >&2
+    rm -f "$dir/SingletonLock" "$dir/SingletonSocket" "$dir/SingletonCookie"
+  fi
+}
+
+flags() {
+  echo --user-data-dir="$1" --password-store=basic --no-first-run --no-default-browser-check \
+    --force-renderer-accessibility --disable-session-crashed-bubble --hide-crash-restore-bubble
+}
+
+start() {
+  local name="$1" url="${2:-}" dir pid
+  dir=$(profile_dir "$name") || exit 1
+  check_pin
+  mkdir -p "$dir"
+  pid=$(main_pid "$dir")
+  if [ -n "$pid" ]; then
+    # Already running: hand the URL to the same instance (Chromium forwards it).
+    [ -n "$url" ] && "$CHROMIUM" $(flags "$dir") "$url" </dev/null >/dev/null 2>&1 &
+    echo "running $name $pid"
+    return 0
+  fi
+  clear_stale_lock "$dir"
+  # Chrome only joins the accessibility tree when started after the bus with these set.
+  pgrep -f at-spi-bus-launcher >/dev/null || (setsid /usr/libexec/at-spi-bus-launcher --launch-immediately </dev/null >/dev/null 2>&1 &)
+  GTK_MODULES=gail:atk-bridge ACCESSIBILITY_ENABLED=1 setsid "$CHROMIUM" $(flags "$dir") --start-maximized ${url:+"$url"} \
+    </dev/null >"$ROOT/$name.log" 2>&1 &
+  for _ in $(seq 1 40); do
+    pid=$(main_pid "$dir")
+    # SingletonLock is a symlink to "hostname-pid" that never resolves, so test -L, not -e.
+    [ -n "$pid" ] && [ -L "$dir/SingletonLock" ] && { echo "started $name $pid"; return 0; }
+    sleep 0.25
+  done
+  die "Chromium did not start on profile $name; see $ROOT/$name.log"
+}
+
+stop() {
+  local dir pid
+  dir=$(profile_dir "$1") || exit 1
+  pid=$(main_pid "$dir")
+  [ -z "$pid" ] && { echo "not running $1"; return 0; }
+  # Close its windows the way a user would: Chromium then quits cleanly and
+  # writes cookies and local storage. SIGTERM does not: Chromium 156 exits at
+  # once, leaving its locks and losing up to 30s of unflushed cookies.
+  local w
+  for w in $(wmctrl -lp 2>/dev/null | awk -v p="$pid" '$3 == p {print $1}'); do wmctrl -ic "$w"; done
+  for _ in $(seq 1 60); do
+    kill -0 "$pid" 2>/dev/null || { echo "stopped $1"; return 0; }
+    sleep 0.25
+  done
+  kill -TERM "$pid" 2>/dev/null
+  for _ in $(seq 1 20); do
+    kill -0 "$pid" 2>/dev/null || { echo "terminated $1 (windows did not close; recent cookies may be lost)"; return 0; }
+    sleep 0.25
+  done
+  kill -KILL "$pid" 2>/dev/null
+  echo "killed $1 (did not exit; recent cookies may be lost)"
+}
+
+status() {
+  [ -d "$ROOT" ] || return 0
+  for d in "$ROOT"/*/; do
+    [ -d "$d" ] || continue
+    local n pid
+    n=$(basename "$d")
+    pid=$(main_pid "${d%/}")
+    [ -n "$pid" ] && echo "$n $pid"
+  done
+  return 0
+}
+
+dump() {
+  local name="$1" url="$2" dir
+  dir=$(profile_dir "$name") || exit 1
+  [ -n "$(main_pid "$dir")" ] && die "profile $name is open; stop it first"
+  clear_stale_lock "$dir"
+  timeout 60 "$CHROMIUM" $(flags "$dir") --headless=new --disable-gpu --virtual-time-budget=5000 --dump-dom "$url" 2>/dev/null
+}
+
+case "${1:-}" in
+  version) echo "$VERSION" ;;
+  start) shift; [ $# -ge 1 ] || die "usage: start <profile> [url]"; start "$@" ;;
+  stop) shift; [ $# -eq 1 ] || die "usage: stop <profile>"; stop "$1" ;;
+  stop-all) for p in $(status | awk '{print $1}'); do stop "$p"; done ;;
+  status) status ;;
+  path) shift; profile_dir "${1:-}" ;;
+  dump) shift; [ $# -eq 2 ] || die "usage: dump <profile> <url>"; dump "$1" "$2" ;;
+  *) sed -n '2,20p' "$0"; exit 2 ;;
+esac

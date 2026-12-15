@@ -1,9 +1,12 @@
 #!/usr/bin/env bun
-/** cubicle CLI: manage the local value stash. */
+/** cubicle CLI: computers, ownership, backups and the local value stash. Admin side: agents never get these. */
 import { loadEnv } from '../src/env'
 import { listValues, removeValue, setValue } from '../src/stash'
 import { setupComputer } from '../src/computer'
 import { checkEnv, formatChecks } from '../src/preflight'
+import { makeService } from '../src/setup'
+import { ADMIN, issueToken, sessionFromEnv } from '../src/identity'
+import { ledgerJsonPath } from '../src/paths'
 
 await loadEnv()
 
@@ -22,7 +25,26 @@ ________________|_|________________
 
 const usage = `${LOGO}
 cubicle doctor                         check the setup
-cubicle setup                          create + provision a computer, then pause it
+
+Agents (run by an agent in its own shell):
+cubicle agent token [--name <agent>]   this session's identity token (same one every time)
+cubicle agent list                     known agents
+
+Computers (you, the owner of this machine):
+cubicle computers                      every computer, with owner, state and disk
+cubicle create <name> --owner <agent>  a new local VM for an agent
+cubicle start <computer>               boot a stopped computer (same VM)
+cubicle stop <computer>                shut down, keeping the disk
+cubicle reassign <computer> <agent>    give a computer to another agent
+cubicle erase <computer> --confirm <computer>     delete the VM and its disk (backups stay)
+cubicle recreate <computer> --confirm <computer>  new VM, same disk (backup, erase, restore)
+cubicle backup <computer> [--leave-stopped]       full-disk backup (stops it for consistency)
+cubicle backups [computer]             list backups
+cubicle restore <backup> [--as <name>] [--owner <agent>]
+cubicle events [computer]              audit log
+cubicle ledger                         where the ledger export lives
+
+Stash:
 cubicle stash <name> --file <path>     stash a file's contents
 cubicle stash <name> --stdin           stash piped input
 cubicle stash <name> --value <string>  stash a literal (careful: shell history)
@@ -32,29 +54,117 @@ cubicle stash --rm <name>              forget one
 Stashed values can be typed into the computer with the computer_paste tool
 without ever entering a model's context.`
 
+const flag = (f: string) => {
+  const i = rest.indexOf(f)
+  return i === -1 ? null : (rest[i + 1] ?? '')
+}
+const VALUE_FLAGS = new Set(['--name', '--owner', '--confirm', '--as', '--file', '--value', '--note', '--rm'])
+const positional = rest.filter((a, i) => !a.startsWith('--') && !(i > 0 && VALUE_FLAGS.has(rest[i - 1]!)))
+const die = (msg: string): never => {
+  console.error(msg)
+  process.exit(1)
+}
+
 if (cmd === 'doctor') {
   const checks = await checkEnv()
   console.log(formatChecks(checks))
-  process.exit(checks.some((c) => !c.ok && c.name !== '1Password CLI') ? 1 : 0)
+  process.exit(checks.some((c) => !c.ok && !c.optional) ? 1 : 0)
 }
 
 if (cmd === 'setup') {
-  if (!process.env.E2B_API_KEY) {
-    console.error('E2B_API_KEY is not set. Get a key at https://e2b.dev, then:\n  echo "E2B_API_KEY=e2b_..." > .env')
-    process.exit(1)
-  }
+  if (process.env.CUBICLE_BACKEND !== 'e2b') die('Local computers are made per agent now: cubicle create <name> --owner <agent>. (CUBICLE_BACKEND=e2b cubicle setup for the old E2B path.)')
   await setupComputer()
+  process.exit(0)
+}
+
+const ADMIN_CMDS = ['agent', 'computers', 'create', 'start', 'stop', 'reassign', 'erase', 'recreate', 'backup', 'backups', 'restore', 'events', 'ledger']
+if (cmd && ADMIN_CMDS.includes(cmd)) {
+  const svc = makeService()
+  const [a1, a2] = positional
+  try {
+    switch (cmd) {
+      case 'agent': {
+        if (a1 === 'token') {
+          const { agent, token } = issueToken(svc.ledger, { name: flag('--name') ?? undefined })
+          console.error(`identity ${agent.id}${sessionFromEnv() && !flag('--name') ? ' (this session)' : ''}. Pass this as agent_token on every computer_* call:`)
+          console.log(token)
+        } else if (a1 === 'list') {
+          for (const a of svc.ledger.agents()) console.log(`${a.id}  ${a.label}  ${a.created_at}`)
+        } else die('cubicle agent token | cubicle agent list')
+        break
+      }
+      case 'computers': {
+        const rows = svc.list(ADMIN)
+        if (!rows.length) console.log('no computers')
+        for (const c of rows)
+          console.log(`${c.id}  ${c.name.padEnd(16)} ${c.state.padEnd(11)} owner=${c.owner}  ${c.cua_id ?? '-'}  profiles=${c.profiles.map((p) => p.name).join(',') || '-'}`)
+        break
+      }
+      case 'create': {
+        if (!a1) die('cubicle create <name> --owner <agent>')
+        const owner = flag('--owner') ?? die('--owner <agent> is required: computers always belong to an agent')
+        if (!svc.ledger.agent(owner)) die(`no agent ${owner}; the agent runs \`cubicle agent token\` first`)
+        const c = await svc.create(ADMIN, a1!, { owner })
+        console.log(`created ${c.name} (${c.id}) on ${c.cua_id} for ${owner}`)
+        break
+      }
+      case 'start':
+        console.log(`running ${(await svc.start(ADMIN, a1 ?? die('cubicle start <computer>'))).name}`)
+        break
+      case 'stop':
+        console.log(`stopped ${(await svc.stop(ADMIN, a1 ?? die('cubicle stop <computer>'))).name}`)
+        break
+      case 'reassign': {
+        if (!a1 || !a2) die('cubicle reassign <computer> <agent>')
+        const c = svc.reassign(ADMIN, a1!, a2!)
+        console.log(`${c.name} now belongs to ${c.owner}`)
+        break
+      }
+      case 'erase': {
+        if (!a1) die('cubicle erase <computer> --confirm <computer>')
+        await svc.erase(ADMIN, a1!, flag('--confirm') ?? '')
+        console.log(`erased ${a1}; its backups are kept (cubicle backups)`)
+        break
+      }
+      case 'recreate': {
+        if (!a1) die('cubicle recreate <computer> --confirm <computer>')
+        const c = await svc.recreate(ADMIN, a1!, flag('--confirm') ?? '')
+        console.log(`recreated ${c.name} on ${c.cua_id}`)
+        break
+      }
+      case 'backup': {
+        const b = await svc.backup(ADMIN, a1 ?? die('cubicle backup <computer>'), { leaveStopped: rest.includes('--leave-stopped') })
+        console.log(`${b.id}  ${b.path}  ${(b.bytes / 1024 ** 3).toFixed(2)} GiB logical${b.clone ? ' (APFS clone: same disk, not off-machine)' : ''}`)
+        break
+      }
+      case 'backups': {
+        const cid = a1 ? svc.resolve(ADMIN, a1).id : undefined
+        for (const b of svc.ledger.backups(cid)) console.log(`${b.id}  ${b.computer_id}  ${b.created_at}  ${b.path}`)
+        break
+      }
+      case 'restore': {
+        const c = await svc.restore(ADMIN, a1 ?? die('cubicle restore <backup>'), { asName: flag('--as') ?? undefined, owner: flag('--owner') ?? undefined })
+        console.log(`restored ${c.name} (${c.id}) on ${c.cua_id}, owner ${c.owner}`)
+        break
+      }
+      case 'events': {
+        const cid = a1 ? svc.resolve(ADMIN, a1).id : undefined
+        for (const e of svc.ledger.events(cid)) console.log(`${e.at}  ${e.actor}  ${e.computer_id ?? '-'}  ${e.action}  ${e.detail}`)
+        break
+      }
+      case 'ledger':
+        console.log(ledgerJsonPath())
+        break
+    }
+  } catch (e: any) {
+    die(String(e?.message ?? e))
+  }
   process.exit(0)
 }
 
 if (cmd !== 'stash') {
   console.log(usage)
   process.exit(rest.length ? 1 : 0)
-}
-
-const flag = (f: string) => {
-  const i = rest.indexOf(f)
-  return i === -1 ? null : (rest[i + 1] ?? '')
 }
 
 if (rest.includes('--list')) {

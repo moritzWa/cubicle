@@ -1,7 +1,10 @@
-/** One persistent computer per user: create, resume, idle-pause. */
+/**
+ * Legacy single-computer E2B path, used by the evals and CUBICLE_BACKEND=e2b.
+ * The MCP server now goes through src/service.ts with local Cua VMs by default.
+ */
 import { Sandbox } from '@e2b/desktop'
-import { Vm } from './vm'
-import { provision, launchChrome, streamUrl } from './provision'
+import { E2bVm as Vm, e2bStreamUrl as streamUrl } from './backend/e2b'
+import { provision, launchChrome } from './provision'
 import { chromeOnBus } from './accessibility'
 
 const STATE = `${process.env.HOME}/.cubicle/computer.json`

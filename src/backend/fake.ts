@@ -1,0 +1,81 @@
+/** In-memory backend for tests. Hooks let a test hold an operation open to prove overlap or serialization. */
+import type { Backend, BackendStatus, Created, Transport } from './types'
+
+type FakeVm = { state: 'running' | 'stopped'; uid: string; files: Map<string, string>; log: string[] }
+
+export class FakeBackend implements Backend {
+  readonly kind = 'fake'
+  vms = new Map<string, FakeVm>()
+  unreachable = new Set<string>()
+  calls: string[] = []
+  /** Called inside every sh(); a test can return a promise to hold the command open. */
+  onSh: (handle: string, cmd: string) => Promise<void> | void = () => {}
+  private n = 0
+
+  async create(name: string): Promise<Created> {
+    this.calls.push(`create ${name}`)
+    const handle = `fake:${name}`
+    this.vms.set(handle, { state: 'running', uid: `uid-${++this.n}`, files: new Map(), log: [] })
+    return { handle, uid: this.vms.get(handle)!.uid, image: 'fake-image', diskPaths: [`/fake/${name}`] }
+  }
+
+  async status(handle: string): Promise<BackendStatus> {
+    if (this.unreachable.has(handle)) return { status: 'unreachable', detail: 'fake network down' }
+    const vm = this.vms.get(handle)
+    if (!vm) return { status: 'missing' }
+    return { status: vm.state, uid: vm.uid }
+  }
+
+  async start(handle: string) {
+    this.calls.push(`start ${handle}`)
+    const vm = this.vms.get(handle)
+    if (!vm) throw new Error('missing')
+    vm.state = 'running'
+  }
+
+  async stop(handle: string) {
+    this.calls.push(`stop ${handle}`)
+    const vm = this.vms.get(handle)
+    if (vm) vm.state = 'stopped'
+  }
+
+  async connect(handle: string): Promise<Transport> {
+    const self = this
+    const vm = () => {
+      const v = self.vms.get(handle)
+      if (!v || v.state !== 'running') throw new Error(`${handle} is not running`)
+      return v
+    }
+    return {
+      id: handle,
+      home: '/home/cua',
+      display: ':1',
+      async sh(cmd: string) {
+        vm().log.push(cmd)
+        await self.onSh(handle, cmd)
+        return `ok ${cmd}`
+      },
+      async writeFile(path: string, data: any) {
+        vm().files.set(path, typeof data === 'string' ? data : new TextDecoder().decode(data))
+      },
+      async readFile(path: string) {
+        return new TextEncoder().encode(vm().files.get(path) ?? '')
+      },
+      async screenshot() {
+        return new Uint8Array([137, 80, 78, 71])
+      },
+      async viewerUrl() {
+        return `http://viewer/${handle}`
+      },
+    }
+  }
+
+  async destroy(handle: string) {
+    this.calls.push(`destroy ${handle}`)
+    this.vms.delete(handle)
+  }
+
+  async diskPaths(handle: string) {
+    return [`/fake/${handle}`]
+  }
+}

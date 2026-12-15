@@ -4,14 +4,14 @@ import type { Vm } from './vm'
 export type Focus = { role?: string; name?: string; password?: boolean }
 export type FieldNode = { role: string; label: string; box: [number, number, number, number] | null }
 
-const AGENT = '/home/user/accessibility.py'
+const agentPath = (vm: Vm) => `${vm.home}/accessibility.py`
 
 export async function installAccessibility(vm: Vm) {
-  await vm.sbx.files.write(AGENT, await Bun.file(`${import.meta.dir}/../vmagent/accessibility.py`).text())
+  await vm.writeFile(agentPath(vm), await Bun.file(`${import.meta.dir}/../vmagent/accessibility.py`).text())
 }
 
 const call = async <T>(vm: Vm, cmd: 'url' | 'focus' | 'fields' | 'present', fallback: T): Promise<T> => {
-  const out = await vm.x(`python3 ${AGENT} ${cmd}`, 90_000)
+  const out = await vm.x(`python3 ${agentPath(vm)} ${cmd}`, 90_000)
   try {
     return JSON.parse(out) as T
   } catch {

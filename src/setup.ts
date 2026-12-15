@@ -1,0 +1,17 @@
+/** Wire the service to the ledger and the configured backends. */
+import { Ledger } from './ledger'
+import { Cubicle } from './service'
+import { CuaBackend, cuaPrefix } from './backend/cua'
+import { E2bBackend } from './backend/e2b'
+import { FakeBackend } from './backend/fake'
+import type { Backend } from './backend/types'
+
+/**
+ * Local Cua QEMU VMs are the default. E2B stays available with
+ * CUBICLE_BACKEND=e2b; cloud offloading is deferred. "fake" is for tests.
+ */
+export function makeService(ledger = new Ledger()) {
+  const backends: Record<string, Backend> = { 'cua-qemu': new CuaBackend(), e2b: new E2bBackend() }
+  if (process.env.CUBICLE_BACKEND === 'fake') backends.fake = new FakeBackend()
+  return new Cubicle(ledger, backends, { defaultBackend: process.env.CUBICLE_BACKEND ?? 'cua-qemu', prefix: cuaPrefix() })
+}

@@ -6,7 +6,8 @@ import pyatspi
 
 def chrome():
     for app in pyatspi.Registry.getDesktop(0):
-        if app and 'hrome' in (app.name or ''):
+        # 'hrom' matches both Google Chrome and Chromium
+        if app and 'hrom' in (app.name or ''):
             return app
 
 def walk(node, depth=0):

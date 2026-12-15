@@ -1,60 +1,190 @@
 #!/usr/bin/env bun
 /**
- * Cubicle inner MCP server: gives any MCP client (Claude Code, Codex, our own
- * loop) a persistent, authenticated computer.
+ * Cubicle MCP server: gives any MCP client persistent, authenticated computers.
+ *
+ * Every tool call carries the caller's identity (agent_token, or
+ * CUBICLE_AGENT_TOKEN for a server dedicated to one agent) and acts only on
+ * computers that agent owns. There is no tool to reassign, restore or list
+ * other agents' computers: those are CLI-only (bin/cubicle.ts).
  */
 import { loadEnv } from '../src/env'
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { z } from 'zod'
-import { getComputer, IdlePauser, takeoverUrl } from '../src/computer'
-import { requireReady } from '../src/preflight'
+import { basename } from 'node:path'
 import { currentUrl, focusedElement, pageFields, waitForPage } from '../src/accessibility'
 import { paste } from '../src/paste'
 import { listValues } from '../src/stash'
-import { basename } from 'node:path'
+import { makeService } from '../src/setup'
+import { callerFromToken, type Caller } from '../src/identity'
+import { DEFAULT_PROFILE, ensureBrowser, checkProfileName } from '../src/browser'
 import type { Vm } from '../src/vm'
+import type { Computer } from '../src/ledger'
 
 await loadEnv()
 
-let vm: Vm | null = null
+const svc = makeService()
+const text = (s: string) => ({ content: [{ type: 'text' as const, text: s }] })
+const fail = (e: unknown) => ({ content: [{ type: 'text' as const, text: String((e as any)?.message ?? e) }], isError: true })
 
-// Pause the computer when the session goes quiet: a sandbox that hits its own
-// timeout silently reverts to the last pause, losing logins and any work since.
-const idle = new IdlePauser(
-  () => vm,
-  () => {
-    vm = null
+/** Which profile each computer's browser tools use; changed with computer_browser. */
+const activeProfile = new Map<string, string>()
+
+// E2B sandboxes silently revert to their last pause when they hit their timeout,
+// so idle E2B computers are stopped (paused). Local VMs have no such timeout.
+const idleTimers = new Map<string, ReturnType<typeof setTimeout>>()
+function touchIdle(caller: Caller, c: Computer) {
+  if (c.backend !== 'e2b') return
+  clearTimeout(idleTimers.get(c.id))
+  const t = setTimeout(() => void svc.stop(caller, c.id).catch(() => {}), 90_000)
+  ;(t as any).unref?.()
+  idleTimers.set(c.id, t)
+}
+
+const identity = {
+  agent_token: z
+    .string()
+    .optional()
+    .describe('Your Cubicle identity. Get it once by running `cubicle agent token` in your shell; pass it on every call.'),
+  computer: z.string().optional().describe('Which of your computers (name or id). Optional when you own exactly one.'),
+}
+type Ids = { agent_token?: string; computer?: string }
+
+const caller = (a: Ids) => callerFromToken(svc.ledger, a.agent_token)
+
+/** Run fn on the caller's computer: ownership checked, serialized per computer, reconnecting if stopped. */
+async function on<T>(a: Ids, fn: (vm: Vm, c: Computer) => Promise<T>): Promise<T> {
+  const who = caller(a)
+  return svc.use(who, a.computer, async (vm, c) => {
+    touchIdle(who, c)
+    return fn(vm, c)
+  })
+}
+
+/** Like on(), but makes sure the computer's browser (its active named profile) is up first. */
+const withBrowser = <T>(a: Ids, fn: (vm: Vm, c: Computer) => Promise<T>) =>
+  on(a, async (vm, c) => {
+    const profile = activeProfile.get(c.id) ?? DEFAULT_PROFILE
+    const path = await ensureBrowser(vm, c, profile)
+    if (!c.profiles.some((p) => p.name === profile)) svc.noteProfile(caller(a), c.id, profile, { path })
+    return fn(vm, c)
+  })
+
+type Handler<A> = (a: A) => Promise<any>
+const safe =
+  <A>(h: Handler<A>): Handler<A> =>
+  async (a) => {
+    try {
+      return await h(a)
+    } catch (e) {
+      return fail(e)
+    }
+  }
+
+const server = new McpServer({ name: 'cubicle', version: '0.2.0' })
+
+server.registerTool(
+  'computer_list',
+  {
+    title: 'List my computers',
+    description: 'Your own computers: name, id, state, browser profiles. Other agents\' computers are never shown.',
+    inputSchema: { agent_token: identity.agent_token },
   },
+  safe(async (a) =>
+    text(
+      JSON.stringify(
+        svc.list(caller(a)).map((c) => ({ id: c.id, name: c.name, state: c.state, last_used_at: c.last_used_at, profiles: c.profiles })),
+        null,
+        1,
+      ),
+    ),
+  ),
 )
 
-const computer = async () => {
-  await requireReady()
-  vm ??= await getComputer()
-  idle.touch()
-  return vm
-}
-const text = (s: string) => ({ content: [{ type: 'text' as const, text: s }] })
+server.registerTool(
+  'computer_create',
+  {
+    title: 'Create a computer',
+    description:
+      'Create a NEW computer (a local Linux VM with Chromium) owned by you. Takes a few minutes. Only call this when you really want another computer: an existing one that is stopped is started automatically by any other tool, and one that is unavailable must be fixed or restored by the user, not replaced.',
+    inputSchema: { agent_token: identity.agent_token, name: z.string().describe('A short name, unique among your computers') },
+  },
+  safe(async (a) => {
+    const c = await svc.create(caller(a), a.name)
+    return text(`created ${c.name} (${c.id}) on ${c.cua_id}`)
+  }),
+)
 
-const server = new McpServer({ name: 'cubicle', version: '0.1.0' })
+server.registerTool(
+  'computer_stop',
+  {
+    title: 'Stop',
+    description: 'Shut the computer down, keeping its disk, logins and files. The next tool call starts the same computer again.',
+    inputSchema: identity,
+  },
+  safe(async (a) => {
+    const c = await svc.stop(caller(a), a.computer)
+    return text(`stopped ${c.name}`)
+  }),
+)
+
+server.registerTool(
+  'computer_browser',
+  {
+    title: 'Browser profile',
+    description:
+      'Switch the browser tools to a named persistent Chromium profile on this computer (created on first use), and optionally open a URL in it. Each profile keeps its own logins. Default profile: "default".',
+    inputSchema: { ...identity, profile: z.string(), url: z.string().optional() },
+  },
+  safe(async (a) =>
+    on(a, async (vm, c) => {
+      checkProfileName(a.profile)
+      const path = await ensureBrowser(vm, c, a.profile, a.url)
+      activeProfile.set(c.id, a.profile)
+      svc.noteProfile(caller(a), c.id, a.profile, { path })
+      return text(`browser tools now use profile ${a.profile} (${path})`)
+    }),
+  ),
+)
+
+server.registerTool(
+  'computer_profile_note',
+  {
+    title: 'Note what a profile is signed into',
+    description:
+      'Record in the ledger which sites/accounts a browser profile is signed into, and that a login was just verified. Labels only: never pass passwords or cookies.',
+    inputSchema: {
+      ...identity,
+      profile: z.string(),
+      sites: z.array(z.string()).optional(),
+      accounts: z.array(z.string()).optional(),
+      verified_login_now: z.boolean().optional(),
+    },
+  },
+  safe(async (a) => {
+    checkProfileName(a.profile)
+    const p = svc.noteProfile(caller(a), a.computer, a.profile, {
+      sites: a.sites,
+      accounts: a.accounts,
+      ...(a.verified_login_now ? { last_verified_login: new Date().toISOString() } : {}),
+    })
+    return text(JSON.stringify(p))
+  }),
+)
 
 server.registerTool(
   'computer_screenshot',
   {
     title: 'Screenshot',
-    description:
-      'Screenshot the computer screen (1024x768). Use after any action that changes the screen.',
-    inputSchema: {},
+    description: 'Screenshot the computer screen. Use after any action that changes the screen.',
+    inputSchema: identity,
   },
-  async () => {
-    const c = await computer()
-    const png = await c.screenshot()
-    return {
-      content: [
-        { type: 'image' as const, data: Buffer.from(png).toString('base64'), mimeType: 'image/png' },
-      ],
-    }
-  },
+  safe(async (a) =>
+    on(a, async (vm) => {
+      const png = await vm.screenshot()
+      return { content: [{ type: 'image' as const, data: Buffer.from(png).toString('base64'), mimeType: 'image/png' }] }
+    }),
+  ),
 )
 
 server.registerTool(
@@ -63,108 +193,90 @@ server.registerTool(
     title: 'Page',
     description:
       'Read the current page WITHOUT a screenshot: URL plus every interactive element with its screen coordinates, from the accessibility tree. Prefer this over screenshots - cheaper, and it gives exact click targets.',
-    inputSchema: {},
+    inputSchema: identity,
   },
-  async () => {
-    const c = await computer()
-    const [url, fields, focus] = await Promise.all([currentUrl(c), pageFields(c), focusedElement(c)])
-    return text(JSON.stringify({ url, focus, fields }, null, 1))
-  },
+  safe(async (a) =>
+    withBrowser(a, async (vm) => {
+      const [url, fields, focus] = await Promise.all([currentUrl(vm), pageFields(vm), focusedElement(vm)])
+      return text(JSON.stringify({ url, focus, fields }, null, 1))
+    }),
+  ),
 )
 
 server.registerTool(
   'computer_click',
   {
     title: 'Click',
-    description:
-      'Click at screen coordinates. Get them from computer_page (box = [x, y, width, height]; click the centre).',
-    inputSchema: { x: z.number(), y: z.number() },
+    description: 'Click at screen coordinates. Get them from computer_page (box = [x, y, width, height]; click the centre).',
+    inputSchema: { ...identity, x: z.number(), y: z.number() },
   },
-  async ({ x, y }) => {
-    const c = await computer()
-    await c.click(x, y)
-    return text(`clicked ${x},${y}`)
-  },
+  safe(async (a) => on(a, async (vm) => (await vm.click(a.x, a.y), text(`clicked ${a.x},${a.y}`)))),
 )
 
 server.registerTool(
   'computer_drag',
   {
     title: 'Drag',
-    description:
-      'Press the mouse at one point, move to another, release. Use for drag-and-drop, sliders, resize handles, and selecting text.',
-    inputSchema: { fromX: z.number(), fromY: z.number(), toX: z.number(), toY: z.number() },
+    description: 'Press the mouse at one point, move to another, release. Use for drag-and-drop, sliders, resize handles, and selecting text.',
+    inputSchema: { ...identity, fromX: z.number(), fromY: z.number(), toX: z.number(), toY: z.number() },
   },
-  async ({ fromX, fromY, toX, toY }) => {
-    const c = await computer()
-    await c.drag(fromX, fromY, toX, toY)
-    return text(`dragged ${fromX},${fromY} -> ${toX},${toY}`)
-  },
+  safe(async (a) =>
+    on(a, async (vm) => {
+      await vm.drag(a.fromX, a.fromY, a.toX, a.toY)
+      return text(`dragged ${a.fromX},${a.fromY} -> ${a.toX},${a.toY}`)
+    }),
+  ),
 )
 
 server.registerTool(
   'computer_type',
   {
     title: 'Type',
-    description:
-      'Type text into the focused field. Never use this for passwords or codes - use computer_fill_secret.',
-    inputSchema: { text: z.string() },
+    description: 'Type text into the focused field. Never use this for passwords or codes - use computer_paste.',
+    inputSchema: { ...identity, text: z.string() },
   },
-  async ({ text: t }) => {
-    const c = await computer()
-    await c.type(t)
-    return text(`typed ${t.length} chars`)
-  },
+  safe(async (a) => on(a, async (vm) => (await vm.type(a.text), text(`typed ${a.text.length} chars`)))),
 )
 
 server.registerTool(
   'computer_key',
   {
     title: 'Key',
-    description:
-      'Press a key or chord, e.g. Return, Tab, Escape, ctrl+l.',
-    inputSchema: { key: z.string() },
+    description: 'Press a key or chord, e.g. Return, Tab, Escape, ctrl+l.',
+    inputSchema: { ...identity, key: z.string() },
   },
-  async ({ key }) => {
-    const c = await computer()
-    await c.key(key)
-    return text(`pressed ${key}`)
-  },
+  safe(async (a) => on(a, async (vm) => (await vm.key(a.key), text(`pressed ${a.key}`)))),
 )
 
 server.registerTool(
   'computer_navigate',
   {
     title: 'Navigate',
-    description:
-      'Open a URL in the browser.',
-    inputSchema: { url: z.string() },
+    description: 'Open a URL in the browser (the active named profile of this computer).',
+    inputSchema: { ...identity, url: z.string() },
   },
-  async ({ url }) => {
-    const c = await computer()
-    await c.key('ctrl+l')
-    await c.type(url)
-    await c.key('Return')
-    const { url: landed, nodes } = await waitForPage(c)
-    return text(
-      `navigated to ${landed || url} (${nodes} elements)` +
-        (nodes <= 2 ? '. The page looks empty: it may still be loading, or it may be a block page - take a screenshot.' : ''),
-    )
-  },
+  safe(async (a) =>
+    withBrowser(a, async (vm) => {
+      await vm.key('ctrl+l')
+      await vm.type(a.url)
+      await vm.key('Return')
+      const { url: landed, nodes } = await waitForPage(vm)
+      return text(
+        `navigated to ${landed || a.url} (${nodes} elements)` +
+          (nodes <= 2 ? '. The page looks empty: it may still be loading, or it may be a block page - take a screenshot.' : ''),
+      )
+    }),
+  ),
 )
 
 server.registerTool(
   'computer_shell',
   {
     title: 'Shell',
-    description:
-      'Run a shell command inside the computer (Ubuntu, user `user`).',
-    inputSchema: { command: z.string() },
+    description: 'Run a shell command inside the computer (Ubuntu, user cua on local computers).',
+    inputSchema: { ...identity, command: z.string() },
   },
-  async ({ command }) => {
-    const c = await computer()
-    return text((await c.sh(command, 60_000)).slice(0, 8000))
-  },
+  safe(async (a) => on(a, async (vm) => text((await vm.sh(a.command, 60_000)).slice(0, 8000)))),
 )
 
 server.registerTool(
@@ -172,25 +284,27 @@ server.registerTool(
   {
     title: 'Paste a value',
     description:
-      "Type a value into the focused field without ever seeing it. Click the field first.\n" +
+      'Type a value into the focused field without ever seeing it. Click the field first.\n' +
       "from='1password': takes the item matching the page's domain (field: username | password | otp).\n" +
       "from='stash': a value the user stashed locally by name (see computer_stash_list).\n" +
       'Refuses if the focused element is not a text field, if a password would land somewhere that is not a password field, or if no 1Password item matches the domain.',
     inputSchema: {
+      ...identity,
       from: z.enum(['1password', 'stash']),
       field: z.enum(['username', 'password', 'otp']).optional(),
       name: z.string().optional(),
     },
   },
-  async ({ from, field, name }) => {
-    const c = await computer()
-    if (from === 'stash') {
-      if (!name) return text(JSON.stringify({ status: 'refused', reason: 'stash needs a name' }))
-      return text(JSON.stringify(await paste(c, { from: 'stash', name })))
-    }
-    if (!field) return text(JSON.stringify({ status: 'refused', reason: '1password needs a field' }))
-    return text(JSON.stringify(await paste(c, { from: '1password', field })))
-  },
+  safe(async (a) =>
+    on(a, async (vm) => {
+      if (a.from === 'stash') {
+        if (!a.name) return text(JSON.stringify({ status: 'refused', reason: 'stash needs a name' }))
+        return text(JSON.stringify(await paste(vm, { from: 'stash', name: a.name })))
+      }
+      if (!a.field) return text(JSON.stringify({ status: 'refused', reason: '1password needs a field' }))
+      return text(JSON.stringify(await paste(vm, { from: '1password', field: a.field })))
+    }),
+  ),
 )
 
 server.registerTool(
@@ -201,39 +315,38 @@ server.registerTool(
       'Names of values the user stashed locally, with sizes - never the values. Use a name with computer_paste. If what you need is missing, ask the user to run: cubicle stash <name> --file <path>',
     inputSchema: {},
   },
-  async () => text(JSON.stringify(await listValues())),
+  safe(async () => text(JSON.stringify(await listValues()))),
 )
 
 server.registerTool(
   'computer_upload_file',
   {
     title: 'Upload a file',
-    description:
-      "Copy a file from the user's machine into the computer. Returns the path inside the computer.",
-    inputSchema: { localPath: z.string(), remotePath: z.string().optional() },
+    description: "Copy a file from the user's machine into the computer. Returns the path inside the computer.",
+    inputSchema: { ...identity, localPath: z.string(), remotePath: z.string().optional() },
   },
-  async ({ localPath, remotePath }) => {
-    const c = await computer()
-    const dest = remotePath ?? `/home/user/${basename(localPath)}`
-    await c.sbx.files.write(dest, await Bun.file(localPath).arrayBuffer())
-    return text(`uploaded to ${dest} (${await c.sh(`stat -c %s ${dest}`)} bytes)`)
-  },
+  safe(async (a) =>
+    on(a, async (vm) => {
+      const dest = a.remotePath ?? `${vm.home}/${basename(a.localPath)}`
+      await vm.writeFile(dest, await Bun.file(a.localPath).arrayBuffer())
+      return text(`uploaded to ${dest} (${await vm.sh(`stat -c %s ${JSON.stringify(dest)}`)} bytes)`)
+    }),
+  ),
 )
 
 server.registerTool(
   'computer_download_file',
   {
     title: 'Download a file',
-    description:
-      "Copy a file out of the computer onto the user's machine (e.g. something the browser downloaded). Browser downloads land in /home/user/Downloads.",
-    inputSchema: { remotePath: z.string(), localPath: z.string() },
+    description: "Copy a file out of the computer onto the user's machine (e.g. something the browser downloaded, in ~/Downloads inside the computer).",
+    inputSchema: { ...identity, remotePath: z.string(), localPath: z.string() },
   },
-  async ({ remotePath, localPath }) => {
-    const c = await computer()
-    const data = await c.sbx.files.read(remotePath, { format: 'bytes' })
-    await Bun.write(localPath, data as Uint8Array)
-    return text(`downloaded ${remotePath} -> ${localPath}`)
-  },
+  safe(async (a) =>
+    on(a, async (vm) => {
+      await Bun.write(a.localPath, await vm.readFile(a.remotePath))
+      return text(`downloaded ${a.remotePath} -> ${a.localPath}`)
+    }),
+  ),
 )
 
 server.registerTool(
@@ -242,32 +355,16 @@ server.registerTool(
     title: 'Takeover',
     description:
       'Get a URL where the user can see and control the computer themselves - for logins, MFA, CAPTCHAs, or anything you should not do unattended. Tell the user what to do there, then wait.',
-    inputSchema: { reason: z.string() },
+    inputSchema: { ...identity, reason: z.string() },
   },
-  async ({ reason }) => {
-    const c = await computer()
-    return text(`Ask the user to open ${takeoverUrl(c)}\nReason: ${reason}`)
-  },
+  safe(async (a) => on(a, async (vm) => text(`Ask the user to open ${await vm.t.viewerUrl()}\nReason: ${a.reason}`))),
 )
 
-process.on('SIGTERM', () => void idle.pauseNow().then(() => process.exit(0)))
-process.on('SIGINT', () => void idle.pauseNow().then(() => process.exit(0)))
-
-server.registerTool(
-  'computer_pause',
-  {
-    title: 'Pause',
-    description:
-      'Pause the computer, saving all state including logins. Call this when finished: if the sandbox hits its timeout instead, everything since the last pause is silently lost.',
-    inputSchema: {},
-  },
-  async () => {
-    const c = await computer()
-    idle.stop()
-    await c.pause()
-    vm = null
-    return text('paused')
-  },
-)
+const shutdown = () => {
+  for (const t of idleTimers.values()) clearTimeout(t)
+  process.exit(0)
+}
+process.on('SIGTERM', shutdown)
+process.on('SIGINT', shutdown)
 
 await server.connect(new StdioServerTransport())

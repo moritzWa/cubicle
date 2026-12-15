@@ -1,0 +1,64 @@
+/** What the computer service needs from a place that runs computers. */
+
+/** A live connection to one running computer. */
+export interface Transport {
+  readonly id: string
+  /** Home directory of the desktop user inside the computer. */
+  readonly home: string
+  /** X display the desktop runs on, e.g. ":1". */
+  readonly display: string
+  /** Run a shell command; never throws, returns stdout+stderr. */
+  sh(cmd: string, timeoutMs?: number): Promise<string>
+  /** Write a file without the content ever appearing on a command line. */
+  writeFile(path: string, data: string | Uint8Array | ArrayBuffer): Promise<void>
+  readFile(path: string): Promise<Uint8Array>
+  screenshot(): Promise<Uint8Array>
+  /** URL where a human can see and drive the desktop. */
+  viewerUrl(): Promise<string>
+}
+
+export type BackendStatus =
+  | { status: 'running'; uid: string | null }
+  | { status: 'stopped'; uid: string | null }
+  | { status: 'missing' }
+  | { status: 'unreachable'; detail: string }
+
+export type Created = { handle: string; uid: string | null; image: string | null; diskPaths: string[] }
+
+export type BackupResult = {
+  path: string
+  bytes: number
+  clone: boolean
+  manifest: Record<string, unknown>
+}
+
+export interface Backend {
+  readonly kind: string
+  /** Make a new computer. Only ever called from an explicit create. */
+  create(name: string): Promise<Created>
+  status(handle: string): Promise<BackendStatus>
+  /** Boot the same computer from its own disk. */
+  start(handle: string): Promise<void>
+  /** Shut down, keeping the disk. */
+  stop(handle: string): Promise<void>
+  connect(handle: string): Promise<Transport>
+  /** Deletes the computer and its disk. Only the confirmed erase path calls this. */
+  destroy(handle: string): Promise<void>
+  diskPaths(handle: string): Promise<string[]>
+  /** Full-disk backup of a stopped computer into dir. */
+  backup?(handle: string, dir: string): Promise<BackupResult>
+  /** Create a computer named name from a backup directory. */
+  restore?(dir: string, name: string): Promise<Created>
+}
+
+export class ComputerUnavailable extends Error {
+  constructor(
+    readonly computer: { id: string; name: string; cua_id: string | null },
+    readonly reason: string,
+  ) {
+    super(
+      `existing computer unavailable: "${computer.name}" (${computer.id}${computer.cua_id ? `, ${computer.cua_id}` : ''}): ${reason}. ` +
+        'Cubicle will not create a replacement on its own. Ask the user to check it (cubicle computers), restore it from a backup (cubicle restore), or create a new computer explicitly.',
+    )
+  }
+}

@@ -1,6 +1,6 @@
 {
   "name": "cubicle-agent",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "A persistent, authenticated computer for your coding agent, over MCP",
   "license": "Apache-2.0",
   "type": "module",
@@ -11,7 +11,8 @@
     "mcp": "bun bin/mcp.ts",
     "setup": "bun bin/cubicle.ts setup",
     "doctor": "bun bin/cubicle.ts doctor",
-    "test": "bun test"
+    "test": "bun test",
+    "test:vm": "CUBICLE_REAL_CUA=1 bun test test/cua.integration.test.ts --timeout 3600000"
   },
   "dependencies": {
     "@e2b/desktop": "^2.4.0",
