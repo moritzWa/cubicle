@@ -73,12 +73,20 @@ it. The model sees `{status: "pasted", chars: 20}`.
 ```bash
 git clone https://github.com/moritzWa/cubicle && cd cubicle
 bun install
-echo 'E2B_API_KEY=e2b_...' > .env        # free key at https://e2b.dev
-bun bin/cubicle.ts setup                 # builds your computer, about a minute
-bun bin/cubicle.ts doctor                # checks everything is in place
+bun bin/cubicle.ts doctor                # needs the cua CLI and qemu (brew install qemu)
 
 claude mcp add cubicle -- bun $PWD/bin/mcp.ts
 ```
+
+Computers are local Linux VMs (Cua, QEMU), one or more per agent. An agent gets its
+identity once with `bun bin/cubicle.ts agent token` in its own shell, passes it as
+`agent_token` on every call, and creates a computer with `computer_create`. It only
+ever sees its own computers. You manage them all from the CLI: `cubicle computers`,
+`reassign`, `backup`, `restore`, `erase`. The old E2B path still works with
+`CUBICLE_BACKEND=e2b`.
+
+Details: [ownership and identity](docs/ownership.md), [backups](docs/recovery.md),
+[browser profiles](docs/browser-profiles.md), [ledger format](docs/ledger.md).
 
 Then ask Claude Code for something behind a login:
 
@@ -87,8 +95,6 @@ Then ask Claude Code for something behind a login:
 The first time it will hit a sign-in page. Ask for `computer_takeover`, open the URL,
 log in by hand, and every later task starts authenticated.
 
-Setup is a separate command because provisioning a fresh sandbox takes longer than the
-60 seconds MCP clients allow for one tool call.
 
 ## Tools
 
@@ -104,7 +110,9 @@ Setup is a separate command because provisioning a fresh sandbox takes longer th
 | `computer_stash_list` | names of locally stashed values, never the values |
 | `computer_upload_file`, `computer_download_file` | move files between your Mac and the computer |
 | `computer_takeover` | a URL where you drive the same desktop yourself |
-| `computer_pause` | save all state, including logins |
+| `computer_list`, `computer_create` | your own computers; making a new one is always explicit |
+| `computer_browser`, `computer_profile_note` | pick a named persistent Chromium profile; record what it is signed into |
+| `computer_stop` | shut down, keeping disk and logins; the next call boots the same VM |
 
 ## Secrets
 
@@ -236,10 +244,16 @@ actions into one model turn, and Chrome profile hydration to drop the E2B depend
 
 ```text
 bin/mcp.ts                the MCP server
-bin/cubicle.ts            setup, doctor, stash
-src/                      computer lifecycle, VM control, accessibility, 1Password, stash
+bin/cubicle.ts            computers, ownership, backups, doctor, stash
+src/service.ts            ownership, per-computer locks, reconnect-never-replace
+src/ledger.ts             SQLite ledger and the ledger.json export
+src/backend/              local Cua QEMU (default), E2B, and a fake for tests
+src/backup.ts             full-disk backup and restore
+src/                      VM control, accessibility, 1Password, stash
 vmagent/accessibility.py  runs inside the computer, reads the AT-SPI tree
+vmagent/cubicle-browser   runs inside the computer, one Chromium per named profile
 evalsite/                 a login site with TOTP, for deterministic tests
+test/                     isolation tests; cua.integration.test.ts runs a real VM
 test/e2e-login.ts         the full login, through MCP
 DESIGN.md                 decisions, risks, what the experiments showed
 ```

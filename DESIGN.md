@@ -133,6 +133,22 @@ Chat UI, billing, multi-tenant auth, profile hydration, image returns, parallel 
 ### Testing
 - A fixed eval set (speed test, read a GitHub setting, download a file) run before changes to the loop or prompts — OpenInstinct's `bench:browser` idea.
 
+## v0.2: local Cua VMs, ownership, recovery (2026-12-15)
+
+- Default backend is now local Cua Linux VMs (kind vm, runtime qemu) through the `cua`
+  CLI. QEMU VMs keep their disk across stop/start; gVisor containers have lost their
+  home on stop, so they are not used. E2B stays as `CUBICLE_BACKEND=e2b`. Cloud
+  offloading is deferred.
+- Each computer has one owner agent, enforced in `src/service.ts`; agents can own
+  several and never see others'. Identity is a token issued per harness session by the
+  CLI, because MCP server processes are shared across sessions. See docs/ownership.md.
+- Reconnect, never replace: a missing VM is an error naming the computer.
+- Backups are full VM disks (overlay plus backing chain), APFS-cloned. Restore was
+  tested end to end with a synthetic HttpOnly cookie and localStorage. docs/recovery.md.
+- Chromium runs with `--password-store=basic` on named profiles, version pinned.
+  `SIGTERM` makes Chromium 156 exit without flushing cookies; the launcher closes
+  windows instead. docs/browser-profiles.md.
+
 ## Research notes
 
 - **Codex local computer use ("Sky"):** `~/.codex/computer-use/Codex Computer Use.app` runs `SkyComputerUseService` (from OpenAI's Sky acquisition). Accessibility-tree first (`get_app_state` → AX tree, act on elements), virtual cursor, doesn't steal focus. Exposed to the model through a persistent **Node REPL** (IPC client type `NODE_REPL`): the model writes JS that calls the computer API, so one model turn can run many actions. Matches OpenAI's advice to prefer code execution over the one-action-per-call `computer` tool. Candidate v1 upgrade: `run_js` tool in the VM with a `computer.*` API + AX tree (Linux: AT-SPI) instead of pure screenshot/click.
