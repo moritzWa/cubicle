@@ -199,16 +199,26 @@ export class Cubicle {
       try {
         await backend.start(c.cua_id)
       } catch (e: any) {
-        throw new ComputerUnavailable(c, `it would not start: ${String(e?.message ?? e).slice(0, 300)}`)
+        const why = `it would not start: ${String(e?.message ?? e).slice(0, 300)}`
+        this.ledger.updateComputer(c.id, { state: 'unavailable' })
+        this.ledger.log('cubicle', c.id, 'unavailable', why)
+        throw new ComputerUnavailable(c, why)
       }
       this.ledger.log('cubicle', c.id, 'started', c.cua_id)
     }
-    if (c.state !== 'running') this.ledger.updateComputer(c.id, { state: 'running' })
     let t = this.transports.get(c.id)
     if (!t) {
-      t = await backend.connect(c.cua_id)
+      try {
+        t = await backend.connect(c.cua_id)
+      } catch (e: any) {
+        const why = `its VM ${c.cua_id} is on but the guest does not answer: ${String(e?.message ?? e).slice(0, 300)}`
+        this.ledger.updateComputer(c.id, { state: 'unavailable' })
+        this.ledger.log('cubicle', c.id, 'unavailable', why)
+        throw new ComputerUnavailable(c, why)
+      }
       this.transports.set(c.id, t)
     }
+    if (c.state !== 'running') this.ledger.updateComputer(c.id, { state: 'running' })
     return t
   }
 

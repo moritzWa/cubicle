@@ -7,6 +7,9 @@ export class FakeBackend implements Backend {
   readonly kind = 'fake'
   vms = new Map<string, FakeVm>()
   unreachable = new Set<string>()
+  /** Handles whose start() fails, or whose guest rejects connect(), as a VM with a broken guest does. */
+  failStart = new Set<string>()
+  failConnect = new Set<string>()
   calls: string[] = []
   /** Called inside every sh(); a test can return a promise to hold the command open. */
   onSh: (handle: string, cmd: string) => Promise<void> | void = () => {}
@@ -31,6 +34,7 @@ export class FakeBackend implements Backend {
     const vm = this.vms.get(handle)
     if (!vm) throw new Error('missing')
     vm.state = 'running'
+    if (this.failStart.has(handle)) throw new Error(`${handle} started but its guest never answered`)
   }
 
   async stop(handle: string) {
@@ -40,6 +44,7 @@ export class FakeBackend implements Backend {
   }
 
   async connect(handle: string): Promise<Transport> {
+    if (this.failConnect.has(handle)) throw new Error('cua: unauthenticated: missing or invalid bearer token')
     const self = this
     const vm = () => {
       const v = self.vms.get(handle)

@@ -227,6 +227,35 @@ describe('reconnect, never replace', () => {
     expect(fake.calls.filter((x) => x.startsWith('create'))).toHaveLength(1)
   })
 
+  test('a VM that will not start is marked unavailable, listed that way, and never replaced', async () => {
+    const { svc, fake, agent, ledger } = setup()
+    const A = agent('agent-a')
+    const c = await svc.create(A, 'broken')
+    await svc.stop(A, c.id)
+    fake.failStart.add(c.cua_id!)
+    await expect(svc.use(A, c.id, async () => 1)).rejects.toThrow(/existing computer unavailable: "broken".*would not start/)
+    expect(ledger.computer(c.id)!.state).toBe('unavailable')
+    expect(svc.list(A)[0]!.state).toBe('unavailable')
+    expect(fake.calls.filter((x) => x.startsWith('create'))).toHaveLength(1)
+  })
+
+  test('a running VM whose guest rejects the connection is a clear unavailable error, and recovers once it answers', async () => {
+    const { svc, fake, agent, ledger } = setup()
+    const A = agent('agent-a')
+    const c = await svc.create(A, 'mute')
+    await svc.stop(A, c.id)
+    fake.failConnect.add(c.cua_id!)
+    const err = await svc.use(A, c.id, async () => 1).catch((e) => e)
+    expect(err).toBeInstanceOf(ComputerUnavailable)
+    expect(err.message).toContain('existing computer unavailable: "mute"')
+    expect(err.message).toContain('guest does not answer')
+    expect(ledger.computer(c.id)!.state).toBe('unavailable')
+    fake.failConnect.delete(c.cua_id!)
+    expect(await svc.use(A, c.id, async () => 7)).toBe(7)
+    expect(ledger.computer(c.id)!.state).toBe('running')
+    expect(fake.calls.filter((x) => x.startsWith('create'))).toHaveLength(1)
+  })
+
   test('a different VM under the same name is detected by its uid', async () => {
     const { svc, fake, agent } = setup()
     const A = agent('agent-a')

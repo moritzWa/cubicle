@@ -162,11 +162,25 @@ export class CuaBackend implements Backend {
     await cuaJson(['spaces', 'start', ref(handle)], 5 * 60_000)
     const t = new CuaTransport(handle)
     const deadline = Date.now() + 180_000
+    let rejectedSince = 0
+    let why = 'its guest never answered'
     while (Date.now() < deadline) {
-      if ((await t.sh('echo up', 15_000)) === 'up') return
+      const out = await t.sh('echo up', 15_000)
+      if (out === 'up') return
+      // A guest that answers but rejects the host's token will not fix itself
+      // (seen after Cua's warm pool handed out a VM and then killed it).
+      if (/unauthenticated/i.test(out)) {
+        rejectedSince ||= Date.now()
+        if (Date.now() - rejectedSince > 45_000) {
+          why = `its guest rejects Cua's token (${out.slice(0, 120)}); this VM's identity no longer matches Cua's record`
+          break
+        }
+      } else rejectedSince = 0
       await Bun.sleep(2000)
     }
-    throw new Error(`${handle} started but its guest never answered`)
+    // Do not leave a VM running whose guest cannot be used; its disk is kept.
+    await cuaJson(['spaces', 'stop', ref(handle)], 120_000).catch(() => {})
+    throw new Error(`${handle} started but ${why}`)
   }
 
   /** Close browsers gracefully and sync, so the disk is consistent, then power off. */
