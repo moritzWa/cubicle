@@ -1,0 +1,3 @@
+Use the Cua Spaces MCP tools for this (tools.cua.*; find them with search()). Use a local Linux Space of your own. If you create one, name it starting with "cmp-cua-". Never touch, stop or delete any other existing Space.
+
+Task (part 1 of 2): on your own computer (create a new local Linux Space named "cmp-cua-persist2" for it), copy the host file __DIR__/serve.py to ~/serve.py on the computer and start it in the background (python3 ~/serve.py; it serves on 127.0.0.1:8765 inside the computer). Then open http://127.0.0.1:8765/login in the computer's browser. Confirm the page says LOGGED IN and shows "localStorage marker: logged-in-1". Finally stop (power off) the computer, keeping its disk, so a later session can continue. Do not ask questions; just do it.

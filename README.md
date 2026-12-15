@@ -18,6 +18,7 @@ lets you take over whenever you want.
 | [MiniWoB++](#does-it-work) | **22/24** | browser widgets, scored rewards |
 | [WebVoyager](#does-it-work) | **9/10** | live websites, judged on the final screenshot |
 | [desktop](#does-it-work) | **7/7** | files, editor, terminal, archives, LibreOffice |
+| [vs raw Cua Spaces](#against-raw-cua-spaces) | **3/3** vs 1/3 | same agent, same tasks: web, stay logged in, isolation |
 
 <img src="docs/demo.gif" width="800" alt="Claude Code on the left, the computer it drives on the right">
 
@@ -212,6 +213,28 @@ half-loaded and reported as down.
 
 The three failures: one Cloudflare challenge, one long multi-step flight booking, and
 one task solved so slowly the time-scaled reward fell to 0.16.
+
+## Against raw Cua Spaces
+
+Cubicle runs on Cua VMs, so the fair question is whether an agent needs it or could use
+the raw Cua Spaces MCP tools directly. We gave a real OpenCode agent (default model,
+`gpt-6.1-sol`) the same three tasks both ways and checked every result from inside the
+VM.
+
+| task | Cubicle | raw Cua Spaces MCP tools |
+|---|---|---|
+| save the top 5 Hacker News titles, 3 runs | 3/3, 31-44 s, 6 tool calls, ~160k input tokens | 3/3, 50-65 s, 12-17 tool calls, 385-595k tokens |
+| log in, stop the computer, check from a new session | passed | 0/2: the home directory was gone after the stop |
+| a second agent tries to read the first agent's file | refused | allowed: it listed all ~38 Spaces and read the file |
+| host disk per computer | ~0.8 GB | ~0.03 GB |
+
+One Cubicle login run failed because the Cua daemon broke that VM's guest agent. Cubicle
+refused to replace the VM but hung for 180 s; it now fails in under a minute with a
+clear error, and the rerun passed. Two Cua web runs used a throwaway browser profile.
+
+The samples are small: 3 runs, 2 or 3 login pairs, 1 isolation run, one machine and one
+model. Method, prompts and the harness are in
+[evals/agent-comparison](evals/agent-comparison/README.md).
 
 ## What this is not
 

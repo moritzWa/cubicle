@@ -1,0 +1,26 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "mcp": {
+    "servers": {
+      "cua": {
+        "type": "local",
+        "command": [
+          "cua",
+          "mcp"
+        ],
+        "disabled": true
+      },
+      "cubicle": {
+        "type": "local",
+        "command": [
+          "bun",
+          "../../bin/mcp.ts"
+        ],
+        "environment": {
+          "CUBICLE_HOME": "./cubicle-home",
+          "CUBICLE_CUA_PREFIX": "cubicle-cmp-"
+        }
+      }
+    }
+  }
+}

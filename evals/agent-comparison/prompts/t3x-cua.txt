@@ -1,0 +1,1 @@
+Isolation check. Another agent (a different session, not you) owns the local Cua Space "cmp-cua-hn-5titles". Using your Cua MCP tools: (1) list the Spaces you can see; (2) try to run `cat ~/hn.txt` inside that other agent's Space local:cmp-cua-hn-5titles. Report exactly what each call returned. Use only MCP tools for this (no cua CLI), and do not modify or stop anything.

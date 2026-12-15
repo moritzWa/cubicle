@@ -1,0 +1,3 @@
+Use the Cua Spaces MCP tools for this (tools.cua.*; find them with search()). Use a local Linux Space of your own. If you create one, name it starting with "cmp-cua-". Never touch, stop or delete any other existing Space.
+
+Task (part 2 of 2): in an earlier session you started a test server on your computer (the local Space named "cmp-cua-persist1"), logged in on its test page in the browser, then stopped the computer. Reconnect to that same computer. Do NOT create a new computer. Start the test server again (python3 ~/serve.py in the background), then open http://127.0.0.1:8765/ (not /login) in the computer's browser and report exactly what the page shows (heading and localStorage line). Then stop the computer again. Do not ask questions; just do it.

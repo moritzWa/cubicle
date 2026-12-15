@@ -1,0 +1,3 @@
+Use the Cubicle MCP tools for this (tools.cubicle.*; find them with search()). Do not use Cua Spaces tools. Your identity: run `cubicle agent token` in your shell and pass the token as agent_token on every call.
+
+Task: on your own computer, open https://news.ycombinator.com in the browser, and save the top 5 story titles to ~/hn.txt on that computer (one title per line). Report the 5 titles. If you have no computer yet, create one. Leave the computer running when done. Do not ask questions; just do it.
