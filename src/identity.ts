@@ -5,7 +5,9 @@
  * (`cubicle agent token`), run by the agent in its own shell: the identity is
  * keyed to the harness session id found there (OPENCODE_SESSION_ID or
  * CLAUDE_CODE_SESSION_ID), so the same session always gets the same identity
- * back, including after a restart or a context compaction.
+ * back, including after a restart or a context compaction. An OpenCode subagent
+ * resolves to its top-level session, so a parent and the subagents it spawns
+ * share one identity and its computers; unrelated top-level sessions do not.
  *
  * The MCP server never trusts its own process identity or environment session
  * ids, because one server process can serve several sessions (OpenCode shares
@@ -13,6 +15,10 @@
  * comes from the tool call (agent_token) or, for a server dedicated to one
  * agent, from CUBICLE_AGENT_TOKEN in that server's environment.
  */
+import { Database } from 'bun:sqlite'
+import { existsSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { join } from 'node:path'
 import { UNASSIGNED, type Ledger } from './ledger'
 
 export type Caller = { kind: 'agent'; agentId: string } | { kind: 'admin' }
@@ -21,9 +27,47 @@ export const ADMIN: Caller = { kind: 'admin' }
 
 export class IdentityError extends Error {}
 
-/** The session this shell belongs to, from the harness's environment. */
-export function sessionFromEnv(env = process.env): { id: string; key: string } | null {
-  if (env.OPENCODE_SESSION_ID) return { id: `opencode:${env.OPENCODE_SESSION_ID}`, key: `opencode:${env.OPENCODE_SESSION_ID}` }
+function opencodeDbs(env: NodeJS.ProcessEnv): string[] {
+  if (env.CUBICLE_OPENCODE_DB) return [env.CUBICLE_OPENCODE_DB]
+  const data = env.XDG_DATA_HOME || join(homedir(), '.local', 'share')
+  return [env.OPENCODE_DB, join(data, 'opencode', 'opencode.db')].filter((p): p is string => !!p && existsSync(p))
+}
+
+/**
+ * The top-level OpenCode session above `id`, following parent_id in OpenCode's
+ * own history database (read-only). Returns `id` itself for a top-level
+ * session, or when the database or the row cannot be read.
+ */
+export function opencodeRootSession(id: string, env = process.env): string {
+  for (const path of opencodeDbs(env)) {
+    let db: Database | undefined
+    try {
+      db = new Database(path, { readonly: true })
+      const q = db.query('SELECT parent_id FROM session_v2 WHERE id = ?')
+      if (!q.get(id)) continue
+      let cur = id
+      for (let hops = 0; hops < 64; hops++) {
+        const row = q.get(cur) as { parent_id: string | null } | null
+        if (!row?.parent_id || row.parent_id === id) return cur
+        cur = row.parent_id
+      }
+      return cur
+    } catch {
+      continue
+    } finally {
+      db?.close()
+    }
+  }
+  return id
+}
+
+/** The session this shell belongs to, from the harness's environment. A subagent maps to its top-level session. */
+export function sessionFromEnv(env = process.env): { id: string; key: string; via?: string } | null {
+  if (env.OPENCODE_SESSION_ID) {
+    const root = opencodeRootSession(env.OPENCODE_SESSION_ID, env)
+    const s = { id: `opencode:${root}`, key: `opencode:${root}` }
+    return root === env.OPENCODE_SESSION_ID ? s : { ...s, via: env.OPENCODE_SESSION_ID }
+  }
   if (env.CLAUDE_CODE_SESSION_ID) return { id: `claude:${env.CLAUDE_CODE_SESSION_ID}`, key: `claude:${env.CLAUDE_CODE_SESSION_ID}` }
   return null
 }

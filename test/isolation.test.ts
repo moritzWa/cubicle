@@ -2,7 +2,8 @@ import { test, expect, describe } from 'bun:test'
 import { join } from 'node:path'
 import { readFileSync } from 'node:fs'
 import { setup, gate, tempHome } from './helpers'
-import { ADMIN, callerFromToken, issueToken, IdentityError } from '../src/identity'
+import { Database } from 'bun:sqlite'
+import { ADMIN, callerFromToken, issueToken, IdentityError, sessionFromEnv } from '../src/identity'
 import { ComputerUnavailable } from '../src/backend/types'
 import { AdminOnly, NotYours, Cubicle } from '../src/service'
 import { Ledger } from '../src/ledger'
@@ -334,5 +335,42 @@ describe('identity', () => {
     expect(b.agent.id).toBe('claude:abc')
     expect(b.token).not.toBe(a1.token)
     expect(() => issueToken(ledger, { env: {} })).toThrow(/no session id/)
+  })
+
+  test('an OpenCode subagent shares its top-level session\'s identity and computers; other sessions stay apart', async () => {
+    const { svc, ledger } = setup()
+    const dbPath = join(tempHome(), 'opencode.db')
+    const oc = new Database(dbPath)
+    oc.run('CREATE TABLE session_v2 (id TEXT PRIMARY KEY, parent_id TEXT)')
+    for (const [id, parent] of <[string, string | null][]>[['ses_root', null], ['ses_child', 'ses_root'], ['ses_grandchild', 'ses_child'], ['ses_other', null], ['ses_loop_a', 'ses_loop_b'], ['ses_loop_b', 'ses_loop_a']])
+      oc.run('INSERT INTO session_v2 VALUES (?, ?)', [id, parent])
+    oc.close()
+    const env = (id: string) => ({ OPENCODE_SESSION_ID: id, CUBICLE_OPENCODE_DB: dbPath })
+
+    const root = issueToken(ledger, { env: env('ses_root') })
+    const child = issueToken(ledger, { env: env('ses_child') })
+    const grandchild = issueToken(ledger, { env: env('ses_grandchild') })
+    const other = issueToken(ledger, { env: env('ses_other') })
+    expect(root.agent.id).toBe('opencode:ses_root')
+    expect(child.token).toBe(root.token)
+    expect(grandchild.token).toBe(root.token)
+    expect(other.agent.id).toBe('opencode:ses_other')
+    expect(other.token).not.toBe(root.token)
+    expect(sessionFromEnv(env('ses_child'))).toEqual({ id: 'opencode:ses_root', key: 'opencode:ses_root', via: 'ses_child' })
+    expect(sessionFromEnv(env('ses_root'))).toEqual({ id: 'opencode:ses_root', key: 'opencode:ses_root' })
+
+    // Unknown sessions, a missing database and a parent cycle all fall back safely.
+    expect(issueToken(ledger, { env: env('ses_unknown') }).agent.id).toBe('opencode:ses_unknown')
+    expect(issueToken(ledger, { env: { OPENCODE_SESSION_ID: 'ses_child', CUBICLE_OPENCODE_DB: join(tempHome(), 'none.db') } }).agent.id).toBe('opencode:ses_child')
+    expect(['opencode:ses_loop_a', 'opencode:ses_loop_b']).toContain(issueToken(ledger, { env: env('ses_loop_a') }).agent.id)
+
+    const P = callerFromToken(ledger, root.token, {})
+    const C = callerFromToken(ledger, child.token, {})
+    const O = callerFromToken(ledger, other.token, {})
+    const c = await svc.create(P, 'parent-main')
+    expect(svc.list(C).map((x) => x.id)).toEqual([c.id])
+    expect(await svc.use(C, 'parent-main', async (vm) => vm.sh('hi'))).toBe('ok hi')
+    expect(svc.list(O)).toEqual([])
+    await expect(svc.use(O, 'parent-main', async () => 1)).rejects.toBeInstanceOf(NotYours)
   })
 })

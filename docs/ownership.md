@@ -53,6 +53,13 @@ Instead every agent carries a token:
    identity `opencode:<session id>` on first use. Running it again in the
    same session returns the same token, so an agent gets its identity back
    after a restart or a context compaction, and keeps its computers.
+   An OpenCode subagent gets its top-level session's identity: the CLI
+   follows `parent_id` in OpenCode's history database (`OPENCODE_DB`, read
+   only) up to the root session. A parent and its subagents therefore share
+   computers, and two unrelated top-level sessions still never see each
+   other's. If the database cannot be read, the subagent gets its own
+   identity. A workstream that continues across top-level sessions uses a
+   named identity instead: `cubicle agent token --name <workstream>`.
 2. The agent passes the token as `agent_token` on every `computer_*` call.
 3. For a server dedicated to one agent (one MCP process per agent), set
    `CUBICLE_AGENT_TOKEN` in that server's environment instead. A call that

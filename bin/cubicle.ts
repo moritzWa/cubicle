@@ -92,7 +92,9 @@ if (cmd && ADMIN_CMDS.includes(cmd)) {
       case 'agent': {
         if (a1 === 'token') {
           const { agent, token } = issueToken(svc.ledger, { name: flag('--name') ?? undefined })
-          console.error(`identity ${agent.id}${sessionFromEnv() && !flag('--name') ? ' (this session)' : ''}. Pass this as agent_token on every computer_* call:`)
+          const s = flag('--name') ? null : sessionFromEnv()
+          const how = s ? (s.via ? ` (shared with your parent session; you are subagent ${s.via})` : ' (this session)') : ''
+          console.error(`identity ${agent.id}${how}. Pass this as agent_token on every computer_* call:`)
           console.log(token)
         } else if (a1 === 'list') {
           for (const a of svc.ledger.agents()) console.log(`${a.id}  ${a.label}  ${a.created_at}`)
