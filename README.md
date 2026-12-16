@@ -53,8 +53,9 @@ This is how we run our own agents.
 3. **Card details need your Touch ID.** Keep cards and bank logins in a vault the service
    account cannot read, say "Finance". At checkout the agent calls
    `computer_paste({ from: "1password", field: "card_number" })`, then `card_expiry` and
-   `card_cvc`. Each one reads the card through the 1Password app, never the service
-   account, so your Mac asks for Touch ID and you see which card and which site. Say no
+   `card_cvc`. The first reads the card through the 1Password app, never the service
+   account, so your Mac asks for Touch ID once for that checkout, naming the card and the
+   site. The rest reuse that approval for 2 minutes on the same site. Say no
    and the agent gets `{ status: "denied" }` with nothing typed. Approve and it gets
    `{ status: "pasted", label, chars, approved: "touch_id" }`; the number never reaches the
    model. Every ask, approval and denial is in `cubicle events`.
@@ -143,7 +144,7 @@ Checked against each product's docs on 2026-12-15.
 | runs on | a VM on your Mac, or E2B | xAI's cloud | your Mac, your machines, your cloud | Browserbase's cloud, browser only |
 | IP that sites see | your home IP (local, and E2B through your Mac) | shared datacenter IPs, or routed through your desktop | the machine it runs on | datacenter, or residential proxies at $12/GB |
 | 1Password | your `op` CLI, any account type, model sees only `pasted` | personal and Family accounts, you approve each login | Teleport signed-in apps with Touch ID | Agentic Autofill |
-| payments | card details need your Touch ID, every time | a saved card pays without asking; don't save it to approve each one | not covered | not covered |
+| payments | card details need your Touch ID, once per checkout | a saved card pays without asking; don't save it to approve each one | not covered | not covered |
 | one agent per computer | yes, others get "not found" | one computer shared by all your Bots | every agent on your account sees every Space | one browser per session |
 | reach it from your phone, Slack, X | no | yes | no | no |
 

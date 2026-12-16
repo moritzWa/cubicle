@@ -26,7 +26,64 @@ export type PasteResult =
 /** Audit hook: the MCP server writes these to the ledger (cubicle events). Labels only, never values. */
 export type Audit = (action: string, detail: string) => void
 
-export type PasteDeps = { audit?: Audit; config?: PasteConfig }
+export type PasteDeps = {
+  audit?: Audit
+  config?: PasteConfig
+  /** Who is pasting; a card approval is only reused by the same agent. */
+  agent?: string
+  /** Clock, for tests. */
+  now?: () => number
+}
+
+/** One Touch ID approval covers one checkout: the same card, site origin and agent, for this long. */
+export const CARD_APPROVAL_MS = 2 * 60_000
+
+/**
+ * Card values approved with Touch ID, held in memory only, as byte buffers so they can be
+ * zeroed. One entry per agent. Each field is zeroed once typed, everything at expiry.
+ */
+type CardApproval = { ref: string; origin: string; title: string; expires: number; values: Map<string, Uint8Array>; timer?: ReturnType<typeof setTimeout> }
+const cardApprovals = new Map<string, CardApproval>()
+
+function forget(agent: string) {
+  const a = cardApprovals.get(agent)
+  if (!a) return
+  for (const b of a.values.values()) b.fill(0)
+  a.values.clear()
+  if (a.timer) clearTimeout(a.timer)
+  cardApprovals.delete(agent)
+}
+
+/** Drop every held approval (tests, shutdown). */
+export const forgetCardApprovals = () => [...cardApprovals.keys()].forEach(forget)
+
+function holdCard(agent: string, ref: string, origin: string, item: ApprovedItem, typed: CardField, now: number) {
+  forget(agent)
+  const values = new Map<string, Uint8Array>()
+  for (const f of CARD_FIELDS) {
+    if (f === typed) continue
+    const v = approvedField(item, f)
+    if (v) values.set(f, new TextEncoder().encode(v))
+  }
+  if (!values.size) return
+  const timer = setTimeout(() => cardApprovals.get(agent)?.expires === now + CARD_APPROVAL_MS && forget(agent), CARD_APPROVAL_MS)
+  ;(timer as any).unref?.()
+  cardApprovals.set(agent, { ref, origin, title: item.title, expires: now + CARD_APPROVAL_MS, values, timer })
+}
+
+/** A held value for this exact card, origin and agent, removed from the hold. Anything else asks again. */
+function takeCard(agent: string, ref: string, origin: string, field: CardField, now: number): { title: string; bytes: Uint8Array } | null {
+  const a = cardApprovals.get(agent)
+  if (!a) return null
+  if (now >= a.expires) return forget(agent), null
+  if (a.ref !== ref || a.origin !== origin) return null
+  const bytes = a.values.get(field)
+  if (!bytes) return null
+  a.values.delete(field)
+  const title = a.title
+  if (!a.values.size) forget(agent)
+  return { title, bytes }
+}
 
 const isCard = (f: string): f is CardField => (CARD_FIELDS as readonly string[]).includes(f)
 
@@ -73,7 +130,19 @@ export async function paste(vm: Vm, source: PasteSource, deps: PasteDeps = {}): 
     if (!url.startsWith('https://')) return { status: 'refused', reason: 'card details only go into https pages' }
     const ref = source.item ?? cfg.card
     if (!ref) return { status: 'refused', reason: 'no card named: pass item, or the user sets paste.card in ~/.cubicle/config.json' }
-    return approved(vm, cfg, audit, field, site, url, ref, () => getApproved(cfg, ref))
+    const agent = deps.agent ?? ''
+    const now = deps.now ?? Date.now
+    const origin = new URL(url).origin
+    const held = takeCard(agent, ref, origin, field, now())
+    if (held) {
+      const value = new TextDecoder().decode(held.bytes)
+      held.bytes.fill(0)
+      const label = `${held.title}/${field}`
+      await vm.typeSecret(value)
+      audit('paste_approved', `${label} on ${site} (same Touch ID approval)`)
+      return { status: 'pasted', from: '1password', label, chars: value.length, approved: 'touch_id', site }
+    }
+    return approved(vm, cfg, audit, field, site, url, ref, () => getApproved(cfg, ref), (item) => holdCard(agent, ref, origin, item, field, now()))
   }
 
   let item: ItemRef
@@ -123,6 +192,7 @@ async function approved(
   url: string,
   wanted: string,
   read: () => Promise<ApprovedItem | null>,
+  onApproved?: (item: ApprovedItem) => void,
 ): Promise<PasteResult> {
   audit('paste_approval_asked', `${wanted}/${field} on ${site}`)
   await notify(cfg, `An agent wants to fill ${wanted} (${field.replace('_', ' ')}) on ${site}`)
@@ -152,6 +222,7 @@ async function approved(
   }
   const value = approvedField(item, field)
   if (!value) return { status: 'refused', reason: `item has no ${field}` }
+  onApproved?.(item)
   await vm.typeSecret(value)
   audit('paste_approved', `${label} on ${site}`)
   return { status: 'pasted', from: '1password', label, chars: value.length, approved: 'touch_id', site }

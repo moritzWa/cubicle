@@ -10,7 +10,7 @@ mock.module('../src/accessibility', () => ({
   focusedElement: async () => ({ role: page.role, name: 'field' }),
   normalizeUrl: (u: string) => u,
 }))
-const { paste } = await import('../src/paste')
+const { paste, forgetCardApprovals, CARD_APPROVAL_MS } = await import('../src/paste')
 const { PASTE_DEFAULTS } = await import('../src/config')
 const { approvalEnv, expiry } = await import('../src/approval')
 
@@ -28,11 +28,15 @@ const cfg = { ...PASTE_DEFAULTS, approvalOp: fakeOp, approvalTimeoutMs: 1000, no
 const typed: string[] = []
 const vm = { typeSecret: async (v: string) => void typed.push(v) } as any
 let events: string[] = []
-const deps = { config: cfg, audit: (a: string, d: string) => void events.push(a + ' ' + d) }
+let clock = 1_000_000
+const deps = { config: cfg, audit: (a: string, d: string) => void events.push(a + ' ' + d), agent: 'agent-a', now: () => clock }
+const prompts = () => calls().filter((c) => c.includes('item get')).length
 const calls = () => (existsSync(log) ? readFileSync(log, 'utf8').trimEnd().split('\n') : [])
 const mode = (m: string) => writeFileSync(join(dir, 'mode'), m)
 
 beforeEach(() => {
+  forgetCardApprovals()
+  clock = 1_000_000
   typed.length = 0
   events = []
   rmSync(log, { force: true })
@@ -124,3 +128,52 @@ test('a login in the approval vault asks Touch ID; one in Main does not', async 
     ' shim=1 item get bank1 --format json --reveal',
   ])
 })
+
+test('one Touch ID approval covers a checkout: three fields, one prompt, every paste logged', async () => {
+  for (const field of ['card_number', 'card_expiry', 'card_cvc'] as const)
+    expect(await paste(vm, { from: '1password', field }, deps)).toMatchObject({ status: 'pasted', approved: 'touch_id', label: 'Test Visa/' + field })
+  expect(typed).toEqual(['4242424242424242', '12/28', '123'])
+  expect(prompts()).toBe(1)
+  expect(events).toEqual([
+    'paste_approval_asked card1/card_number on example.com',
+    'paste_approved Test Visa/card_number on example.com',
+    'paste_approved Test Visa/card_expiry on example.com (same Touch ID approval)',
+    'paste_approved Test Visa/card_cvc on example.com (same Touch ID approval)',
+  ])
+})
+
+test('the approval lasts 2 minutes', async () => {
+  await paste(vm, { from: '1password', field: 'card_number' }, deps)
+  clock += CARD_APPROVAL_MS - 1
+  await paste(vm, { from: '1password', field: 'card_expiry' }, deps)
+  expect(prompts()).toBe(1)
+  clock += 1
+  await paste(vm, { from: '1password', field: 'card_cvc' }, deps)
+  expect(prompts()).toBe(2)
+})
+
+test('another origin, card or agent asks again', async () => {
+  await paste(vm, { from: '1password', field: 'card_number' }, deps)
+  page.url = 'https://pay.example.com/checkout' // same registrable domain, different origin
+  await paste(vm, { from: '1password', field: 'card_expiry' }, deps)
+  expect(prompts()).toBe(2)
+  await paste(vm, { from: '1password', field: 'card_cvc', item: 'card2' }, deps) // different card (refused: its own sites)
+  expect(prompts()).toBe(3)
+  await paste(vm, { from: '1password', field: 'card_cvc' }, { ...deps, agent: 'agent-b' })
+  expect(prompts()).toBe(4)
+})
+
+test('a field already typed, or a declined first prompt, asks again', async () => {
+  await paste(vm, { from: '1password', field: 'card_number' }, deps)
+  await paste(vm, { from: '1password', field: 'card_number' }, deps)
+  expect(prompts()).toBe(2)
+
+  forgetCardApprovals()
+  rmSync(log, { force: true })
+  mode('deny')
+  expect((await paste(vm, { from: '1password', field: 'card_number' }, deps)).status).toBe('denied')
+  mode('ok')
+  expect((await paste(vm, { from: '1password', field: 'card_expiry' }, deps)).status).toBe('pasted')
+  expect(prompts()).toBe(2)
+})
+

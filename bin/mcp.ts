@@ -364,7 +364,7 @@ server.registerTool(
       if (!a.field) return text(JSON.stringify({ status: 'refused', reason: '1password needs a field' }))
       const actor = actorName(caller(a))
       const audit = (action: string, detail: string) => svc.ledger.log(actor, c.id, action, detail)
-      return text(JSON.stringify(await paste(vm, { from: '1password', field: a.field, item: a.item }, { audit })))
+      return text(JSON.stringify(await paste(vm, { from: '1password', field: a.field, item: a.item }, { audit, agent: actor })))
     }),
   ),
 )

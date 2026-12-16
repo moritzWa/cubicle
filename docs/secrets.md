@@ -29,9 +29,17 @@ Card fields are `card_number`, `card_expiry` (MM/YY), `card_exp_month`, `card_ex
 `card_cvc` and `card_name`. The agent pays with your default card (`paste.card` below) or
 names one with `item`.
 
+One Touch ID approval covers one checkout. The first card field reads the whole card in a
+single `op` call, so one prompt. The other fields stay in memory only, as byte buffers that
+are never written to disk or logs, and only for the same card, the same page origin
+(`https://pay.shop.com` is not `https://shop.com`) and the same agent, for at most 2
+minutes. Each field is zeroed once typed, and everything is zeroed at expiry. A different
+site, card or agent, a field typed a second time, or a declined first prompt asks again.
+Every paste is still its own line in `cubicle events`; reuses say "same Touch ID approval".
+
 These reads never use the service account. Cubicle runs `op` without
 `OP_SERVICE_ACCOUNT_TOKEN`, past any wrapper (`OP_SHIM_OFF=1`), and signs out of the app
-session first, so the 1Password app asks for Touch ID on every paste. Just before, a macOS
+session first, so the 1Password app asks for Touch ID for every new approval. Just before, a macOS
 notification names the card and the site. If you decline, or nobody answers within the
 timeout, the result is `denied` and nothing is typed. If the app integration is off
 (1Password > Settings > Developer > Integrate with 1Password CLI), the paste is refused;
