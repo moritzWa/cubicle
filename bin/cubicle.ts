@@ -3,7 +3,8 @@
 import { loadEnv } from '../src/env'
 import { listValues, removeValue, setValue } from '../src/stash'
 import { setupComputer } from '../src/computer'
-import { checkEnv, formatChecks } from '../src/preflight'
+import { checkEnv, checkEgress, formatChecks } from '../src/preflight'
+import { egressMode, forgetEgress, runTunnel, stopTunnel, type SandboxState } from '../src/egress'
 import { makeService } from '../src/setup'
 import { ADMIN, issueToken, sessionFromEnv } from '../src/identity'
 import { cubicleHome, ledgerJsonPath } from '../src/paths'
@@ -27,7 +28,7 @@ ________________|_|________________
 `
 
 const usage = `${LOGO}
-cubicle doctor                         check the setup
+cubicle doctor [computer]              check the setup, and the IP each running computer's browser appears from
 
 Agents (run by an agent in its own shell):
 cubicle agent token [--name <agent>]   this session's identity token (same one every time)
@@ -35,7 +36,10 @@ cubicle agent list                     known agents
 
 Computers (you, the owner of this machine):
 cubicle computers                      every computer, with owner, state and disk
-cubicle create <name> --owner <agent>  a new local VM for an agent
+cubicle create <name> --owner <agent> [--backend e2b] [--egress mac|direct]
+                                       a new computer for an agent (local VM by default)
+cubicle egress <computer> [mac|direct|default]    where its browser traffic leaves: through your Mac
+                                       (default for cloud computers) or direct (docs/egress.md)
 cubicle start <computer>               boot a stopped computer (same VM)
 cubicle stop <computer>                shut down, keeping the disk
 cubicle reassign <computer> <agent>    give a computer to another agent (or "shared")
@@ -80,7 +84,7 @@ const flag = (f: string) => {
   const i = rest.indexOf(f)
   return i === -1 ? null : (rest[i + 1] ?? '')
 }
-const VALUE_FLAGS = new Set(['--name', '--owner', '--holder', '--confirm', '--as', '--file', '--value', '--note', '--rm', '--profile', '--profile-name', '--sites', '--accounts'])
+const VALUE_FLAGS = new Set(['--egress', '--backend', '--name', '--owner', '--holder', '--confirm', '--as', '--file', '--value', '--note', '--rm', '--profile', '--profile-name', '--sites', '--accounts'])
 const positional = rest.filter((a, i) => !a.startsWith('--') && !(i > 0 && VALUE_FLAGS.has(rest[i - 1]!)))
 const die = (msg: string): never => {
   console.error(msg)
@@ -90,7 +94,28 @@ const die = (msg: string): never => {
 if (cmd === 'doctor') {
   const checks = await checkEnv()
   console.log(formatChecks(checks))
+  if (!rest.includes('--no-egress')) {
+    const eg = await checkEgress(makeService(), rest.find((a) => !a.startsWith('--')))
+    console.log(formatChecks(eg))
+    checks.push(...eg)
+  }
   process.exit(checks.some((c) => !c.ok && !c.optional) ? 1 : 0)
+}
+
+if (cmd === 'egress-tunnel') {
+  // Internal: the detached tunnel process a cloud computer's browser egresses through (src/egress.ts).
+  const [id, sandboxId, host, user] = rest
+  if (!id || !sandboxId || !host || !user) die('cubicle egress-tunnel <computer-id> <sandbox-id> <host> <user>')
+  const { Sandbox } = await import('@e2b/desktop')
+  const state = async (sid: string): Promise<SandboxState> => {
+    try {
+      return (await Sandbox.getInfo(sid) as any).state === 'paused' ? 'paused' : 'running'
+    } catch (e: any) {
+      return /not found/i.test(String(e?.message)) ? 'missing' : 'unknown'
+    }
+  }
+  await runTunnel(id!, sandboxId!, host!, user!, state)
+  process.exit(0)
 }
 
 if (cmd === 'setup') {
@@ -99,7 +124,7 @@ if (cmd === 'setup') {
   process.exit(0)
 }
 
-const ADMIN_CMDS = ['agent', 'computers', 'create', 'adopt', 'start', 'stop', 'reassign', 'share', 'release', 'erase', 'recreate', 'backup', 'backup-register', 'backups', 'restore', 'events', 'ledger', 'sweep', 'archive', 'archives', 'nightly', 'archive-verify', 'archive-space', 'sweep-install']
+const ADMIN_CMDS = ['agent', 'computers', 'create', 'egress', 'adopt', 'start', 'stop', 'reassign', 'share', 'release', 'erase', 'recreate', 'backup', 'backup-register', 'backups', 'restore', 'events', 'ledger', 'sweep', 'archive', 'archives', 'nightly', 'archive-verify', 'archive-space', 'sweep-install']
 const list = (s: string | null) => (s ? s.split(',').map((x) => x.trim()).filter(Boolean) : [])
 if (cmd && ADMIN_CMDS.includes(cmd)) {
   const svc = makeService()
@@ -132,7 +157,10 @@ if (cmd && ADMIN_CMDS.includes(cmd)) {
         if (!a1) die('cubicle create <name> --owner <agent>')
         const owner = flag('--owner') ?? die('--owner <agent> is required: computers always belong to an agent')
         if (!svc.ledger.agent(owner)) die(`no agent ${owner}; the agent runs \`cubicle agent token\` first`)
-        const c = await svc.create(ADMIN, a1!, { owner })
+        const egress = flag('--egress')
+        if (egress && egress !== 'mac' && egress !== 'direct') die('--egress mac|direct')
+        const c = await svc.create(ADMIN, a1!, { owner, backend: flag('--backend') ?? undefined })
+        if (egress) svc.ledger.updateComputer(c.id, { egress: egress as 'mac' | 'direct' })
         console.log(`created ${c.name} (${c.id}) on ${c.cua_id} for ${owner}`)
         break
       }
@@ -149,6 +177,19 @@ if (cmd && ADMIN_CMDS.includes(cmd)) {
             : undefined,
         })
         console.log(`adopted ${c.cua_id} as ${c.name} (${c.id}), ${c.state}, owner ${c.owner}${c.owner === 'shared' ? ' (every agent sees it and claims it when needed)' : c.owner === 'unassigned' ? ' (no agent can see it)' : ''}`)
+        break
+      }
+      case 'egress': {
+        if (!a1) die('cubicle egress <computer> [mac|direct|default]')
+        const c = svc.resolve(ADMIN, a1!)
+        if (a2) {
+          if (!['mac', 'direct', 'default'].includes(a2)) die('cubicle egress <computer> mac|direct|default')
+          svc.ledger.updateComputer(c.id, { egress: a2 === 'default' ? null : (a2 as 'mac' | 'direct') })
+          svc.ledger.log('admin', c.id, 'egress', a2)
+          if (egressMode({ ...c, egress: a2 === 'default' ? null : a2 }) === 'direct') stopTunnel(c.id)
+        }
+        const now = svc.ledger.computer(c.id)!
+        console.log(`${now.name}: browser egress ${egressMode(now)}${now.egress ? '' : ' (default for ' + now.backend + ')'}${egressMode(now) === 'mac' ? ': sites see your Mac\'s IP' : ''}. Takes effect on the next browser call.`)
         break
       }
       case 'backup-register': {
@@ -183,7 +224,9 @@ if (cmd && ADMIN_CMDS.includes(cmd)) {
       }
       case 'erase': {
         if (!a1) die('cubicle erase <computer> --confirm <computer>')
+        const gone = svc.resolve(ADMIN, a1!)
         await svc.erase(ADMIN, a1!, flag('--confirm') ?? '', { forceAdopted: rest.includes('--force-adopted') })
+        forgetEgress(gone.id)
         console.log(`erased ${a1}; its backups are kept (cubicle backups)`)
         break
       }

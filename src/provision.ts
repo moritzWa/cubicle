@@ -45,11 +45,12 @@ export async function provision(vm: Vm, log: (s: string) => void = console.log, 
 }
 
 /** Chrome must start AFTER the accessibility bus, with accessibility forced on. */
-export async function launchChrome(vm: Vm, url = 'about:blank') {
+export async function launchChrome(vm: Vm, url = 'about:blank', extraFlags: string[] = []) {
+  const extra = extraFlags.map((f) => "'" + f.replaceAll("'", "'\"'\"'") + "' ").join('')
   await vm.sh(
     `pgrep -x chrome >/dev/null || (DISPLAY=:0 GTK_MODULES=gail:atk-bridge ACCESSIBILITY_ENABLED=1 ` +
       `nohup google-chrome --no-first-run --no-default-browser-check --start-maximized ` +
-      `--force-renderer-accessibility --disable-session-crashed-bubble ${JSON.stringify(url)} ` +
+      `--force-renderer-accessibility --disable-session-crashed-bubble ${extra}${JSON.stringify(url)} ` +
       `</dev/null >/home/user/chrome.log 2>&1 &); sleep 8; true`,
     90_000,
   )

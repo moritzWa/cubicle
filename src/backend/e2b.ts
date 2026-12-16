@@ -31,6 +31,7 @@ export class E2bTransport implements Transport {
     return (await this.sbx.files.read(path, { format: 'bytes' })) as Uint8Array
   }
 
+  publicHost = (port: number) => this.sbx.getHost(port)
   screenshot = () => this.sbx.screenshot()
   viewerUrl = async () => e2bStreamUrl(this.id)
 }

@@ -15,6 +15,8 @@ export interface Transport {
   screenshot(): Promise<Uint8Array>
   /** URL where a human can see and drive the desktop. */
   viewerUrl(): Promise<string>
+  /** Public HTTPS host that reaches this port inside the computer (cloud sandboxes only). */
+  publicHost?(port: number): string
   /** Desktop input for computers without X (macOS); the Linux computers use xdotool over sh(). */
   click?(x: number, y: number): Promise<void>
   drag?(x1: number, y1: number, x2: number, y2: number): Promise<void>

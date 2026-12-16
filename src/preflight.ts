@@ -1,6 +1,11 @@
 /** Human-readable checks for the things that actually go wrong on first run. */
 import type { Vm } from './vm'
 import { cubicleHome } from './paths'
+import type { Cubicle } from './service'
+import type { Computer } from './ledger'
+import type { Transport } from './backend/types'
+import { ADMIN } from './identity'
+import { egressMode, GUEST_SOCKS_PORT } from './egress'
 
 export type Check = { ok: boolean; name: string; detail: string; optional?: boolean }
 
@@ -67,4 +72,64 @@ export async function checkVm(vm: Vm): Promise<Check[]> {
     { ok: chrome !== '0', name: 'browser', detail: `${chrome} processes` },
     { ok: access === 'ok', name: 'accessibility', detail: access },
   ]
+}
+
+const IP = /^[0-9a-f.:]{3,45}$/i
+const ipOf = (s: string) => {
+  const line = s.trim().split('\n').pop()!.trim()
+  return IP.test(line) ? line : null
+}
+
+/** This Mac's public IP as sites see it. */
+export async function macPublicIp(): Promise<string | null> {
+  for (const url of ['https://api.ipify.org', 'https://ipv4.icanhazip.com']) {
+    try {
+      const ip = ipOf(await (await fetch(url, { signal: AbortSignal.timeout(8000) })).text())
+      if (ip) return ip
+    } catch {}
+  }
+  return null
+}
+
+const guestIp = async (t: Transport, viaMac: boolean) => {
+  const proxy = viaMac ? `--socks5-hostname 127.0.0.1:${GUEST_SOCKS_PORT} ` : ''
+  return ipOf(await t.sh(`curl -s -m 10 ${proxy}https://api.ipify.org || curl -s -m 10 ${proxy}https://ipv4.icanhazip.com`, 30_000))
+}
+
+/** The IP each computer's browser appears from. Never boots a stopped computer. */
+export async function egressReport(c: Computer, mac: string | null, t: Transport | null, state: string): Promise<Check> {
+  const name = `egress ${c.name}`
+  if (!t) return { ok: true, optional: true, name, detail: `${state}, not checked (doctor does not boot computers)` }
+  const mode = egressMode(c)
+  const same = (ip: string) => (mac ? (ip === mac ? 'same as this Mac' : `not this Mac's ${mac}`) : 'Mac IP unknown')
+  if (mode === 'mac') {
+    const [via, cloud] = await Promise.all([guestIp(t, true), guestIp(t, false)])
+    if (!via) return { ok: false, name, detail: `egress via your Mac unavailable (tunnel down): the browser is blocked, it does not fall back to the cloud IP ${cloud ?? '?'}` }
+    return { ok: !mac || via === mac, name, detail: `${via} via your Mac (${same(via)}); cloud IP ${cloud ?? '?'} is not used by the browser` }
+  }
+  const ip = await guestIp(t, false)
+  if (!ip) return { ok: false, name, detail: 'could not reach api.ipify.org from the computer' }
+  const why = c.backend === 'e2b' ? 'direct from the cloud (opted out of Mac egress)' : 'direct (local VM traffic is NATed through this Mac)'
+  return { ok: true, name, detail: `${ip} ${why}; ${same(ip)}` }
+}
+
+/** cubicle doctor: egress per computer that is running (or only the named one). */
+export async function checkEgress(svc: Cubicle, only?: string): Promise<Check[]> {
+  const mac = await macPublicIp()
+  const out: Check[] = [{ ok: !!mac, optional: true, name: 'Mac public IP', detail: mac ?? 'could not reach api.ipify.org' }]
+  const computers = only ? [svc.resolve(ADMIN, only)] : svc.ledger.computers().filter((c) => c.state === 'running')
+  for (const c of computers) {
+    try {
+      if (!c.cua_id) {
+        out.push(await egressReport(c, mac, null, c.state))
+        continue
+      }
+      const b = svc.backendOf(c)
+      const st = await b.status(c.cua_id)
+      out.push(await egressReport(c, mac, st.status === 'running' ? await b.connect(c.cua_id) : null, st.status))
+    } catch (e: any) {
+      out.push({ ok: false, name: `egress ${c.name}`, detail: String(e?.message ?? e).slice(0, 200) })
+    }
+  }
+  return out
 }

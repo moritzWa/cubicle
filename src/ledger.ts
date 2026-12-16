@@ -52,6 +52,8 @@ export type Computer = {
   disk_paths: string[]
   /** An existing VM registered with `cubicle adopt`: protected from erase and recreate. */
   adopted: boolean
+  /** Where the browser's traffic leaves: 'mac' (through the owner's Mac), 'direct', or null for the backend default. See docs/egress.md. */
+  egress?: 'mac' | 'direct' | null
 }
 
 export type Agent = { id: string; label: string; session_key: string | null; created_at: string }
@@ -162,6 +164,7 @@ export class Ledger {
       this.db.exec(SCHEMA)
       const cols = (this.db.query('PRAGMA table_info(computers)').all() as any[]).map((c) => c.name)
       if (!cols.includes('adopted')) this.db.exec('ALTER TABLE computers ADD COLUMN adopted INTEGER NOT NULL DEFAULT 0')
+      if (!cols.includes('egress')) this.db.exec('ALTER TABLE computers ADD COLUMN egress TEXT')
     }, false)
   }
 
@@ -445,6 +448,7 @@ export class Ledger {
         disk_paths: c.state === 'erased' ? [] : c.disk_paths,
         adopted: c.adopted,
         protected: c.adopted ? 'adopted: erase and recreate need --force-adopted' : null,
+        egress: c.egress ?? null,
         backups: backups
           .filter((b) => b.computer_id === c.id)
           .map((b) => ({ id: b.id, path: b.path, created_at: b.created_at, bytes: b.bytes, clone: b.clone })),

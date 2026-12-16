@@ -3,6 +3,7 @@ import type { Vm } from './vm'
 import type { Computer } from './ledger'
 import { chromeOnBus } from './accessibility'
 import { launchChrome } from './provision'
+import { chromeEgressFlags, chromeNeedsRestart, egressMode, ensureEgress, writeEgressPolicy } from './egress'
 
 export const DEFAULT_PROFILE = 'default'
 const PROFILE = /^[a-z0-9][a-z0-9_-]{0,62}$/
@@ -27,11 +28,17 @@ export function chooseProfile(c: Computer, saved = ''): string {
 }
 
 /** Returns the profile's path inside the computer. */
-export async function ensureBrowser(vm: Vm, c: Computer, profile?: string, url?: string): Promise<string> {
+export async function ensureBrowser(vm: Vm, c: Computer, profile?: string, url?: string, deps: { ensureEgress?: typeof ensureEgress } = {}): Promise<string> {
   profile ??= chooseProfile(c, c.backend === 'e2b' ? '' : (await vm.x('cubicle-browser selected')).trim())
   checkProfileName(profile)
   if (c.backend === 'e2b') {
-    await launchChrome(vm, url ?? 'about:blank')
+    const mode = egressMode(c)
+    if (mode === 'mac') await (deps.ensureEgress ?? ensureEgress)(vm, c)
+    await writeEgressPolicy(vm, mode)
+    const main = (await vm.sh("p=$(pgrep -o -x chrome) && tr '\\0' ' ' < /proc/$p/cmdline")).trim()
+    // Never keep browsing on a Chromium started for the other mode (e.g. without the proxy).
+    if (main && chromeNeedsRestart(main, mode)) await vm.sh('pkill -x chrome; for i in $(seq 1 20); do pgrep -x chrome >/dev/null || break; sleep 0.5; done; pkill -9 -x chrome; true', 30_000)
+    await launchChrome(vm, url ?? 'about:blank', chromeEgressFlags(mode))
     vm.browserProfile = profile
     return '/home/user/.config/google-chrome'
   }

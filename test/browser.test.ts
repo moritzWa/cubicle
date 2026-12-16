@@ -43,6 +43,6 @@ test('conflicting existing path is refused before launching anything', async () 
 
 test('legacy E2B also records the selected profile for MCP metadata', async () => {
   const vm = new Vm({ home: '/home/user', sh: async () => '' } as any)
-  expect(await ensureBrowser(vm, { ...c([]), backend: 'e2b' }, 'default')).toBe('/home/user/.config/google-chrome')
+  expect(await ensureBrowser(vm, { ...c([]), backend: 'e2b', egress: 'direct' }, 'default')).toBe('/home/user/.config/google-chrome')
   expect(vm.browserProfile).toBe('default')
 })
