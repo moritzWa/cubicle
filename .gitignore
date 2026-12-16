@@ -16,3 +16,6 @@ evals/webvoyager-results.json
 evals/desktop-results.json
 evals/agent-comparison/transcripts/
 evals/agent-comparison/cubicle-home/
+demo/cubicle-home/
+demo/out/
+demo/opencode.json
