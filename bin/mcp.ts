@@ -68,8 +68,13 @@ async function on<T>(a: Ids, fn: (vm: Vm, c: Computer) => Promise<T>): Promise<T
 }
 
 /** Like on(), but makes sure the computer's browser (its active named profile) is up first. */
+const MAC_NO_BROWSER =
+  'is a macOS computer: the browser tools (computer_browser, computer_page, computer_navigate, computer_paste) work on the Linux computers only. ' +
+  'On a Mac use computer_shell (e.g. open -a Safari https://...), computer_screenshot, computer_click, computer_type and computer_key.'
+
 const withBrowser = <T>(a: Ids, fn: (vm: Vm, c: Computer) => Promise<T>) =>
   on(a, async (vm, c) => {
+    if (c.backend === 'cua-lume') throw new Error(`${c.name} ${MAC_NO_BROWSER}`)
     const profile = activeProfile.get(c.id) ?? DEFAULT_PROFILE
     const path = await ensureBrowser(vm, c, profile)
     if (!c.profiles.some((p) => p.name === profile)) svc.noteProfile(caller(a), c.id, profile, { path })
@@ -191,6 +196,7 @@ server.registerTool(
   },
   safe(async (a) =>
     on(a, async (vm, c) => {
+      if (c.backend === 'cua-lume') throw new Error(`${c.name} ${MAC_NO_BROWSER}`)
       checkProfileName(a.profile)
       const path = await ensureBrowser(vm, c, a.profile, a.url)
       activeProfile.set(c.id, a.profile)
@@ -326,7 +332,7 @@ server.registerTool(
   'computer_shell',
   {
     title: 'Shell',
-    description: 'Run a shell command inside the computer (Ubuntu, user cua on local computers).',
+    description: 'Run a shell command inside the computer (Ubuntu, user cua, on the Linux computers; macOS, user lume, on the Mac computers).',
     inputSchema: { ...identity, command: z.string() },
   },
   safe(async (a) => on(a, async (vm) => text((await vm.sh(a.command, 60_000)).slice(0, 8000)))),
@@ -349,7 +355,8 @@ server.registerTool(
     },
   },
   safe(async (a) =>
-    on(a, async (vm) => {
+    on(a, async (vm, c) => {
+      if (c.backend === 'cua-lume') throw new Error(`${c.name} ${MAC_NO_BROWSER}`)
       if (a.from === 'stash') {
         if (!a.name) return text(JSON.stringify({ status: 'refused', reason: 'stash needs a name' }))
         return text(JSON.stringify(await paste(vm, { from: 'stash', name: a.name })))

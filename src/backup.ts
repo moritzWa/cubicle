@@ -58,7 +58,7 @@ export function checkSpace(src: string, dest: string, bytes: number) {
 }
 
 /** cp -c clones on APFS; falls back to a real copy elsewhere. Returns whether it cloned. */
-function cloneFile(src: string, dest: string): boolean {
+export function cloneFile(src: string, dest: string): boolean {
   if (Bun.spawnSync(['cp', '-c', src, dest]).success) return true
   sh(['cp', src, dest])
   return false

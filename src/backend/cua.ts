@@ -23,9 +23,9 @@ const IMAGE = () => process.env.CUBICLE_CUA_IMAGE ?? 'linux'
 const MEMORY = () => process.env.CUBICLE_CUA_MEMORY ?? '3GB'
 export const spacesdDir = () => process.env.CUBICLE_SPACESD_DIR ?? `${process.env.HOME}/.cubicle/spacesd`
 
-type Run = { code: number; stdout: Uint8Array; stderr: string }
+export type Run = { code: number; stdout: Uint8Array; stderr: string }
 
-async function run(args: string[], opts: { stdin?: Uint8Array | string; timeoutMs?: number } = {}): Promise<Run> {
+export async function run(args: string[], opts: { stdin?: Uint8Array | string; timeoutMs?: number } = {}): Promise<Run> {
   const p = Bun.spawn([CUA(), ...args], {
     stdin: opts.stdin === undefined ? 'ignore' : new Blob([opts.stdin as any]),
     stdout: 'pipe',
@@ -42,9 +42,9 @@ async function run(args: string[], opts: { stdin?: Uint8Array | string; timeoutM
   return { code, stdout, stderr }
 }
 
-const text = (r: Run) => new TextDecoder().decode(r.stdout)
+export const text = (r: Run) => new TextDecoder().decode(r.stdout)
 
-async function cuaJson(args: string[], timeoutMs = 60_000) {
+export async function cuaJson(args: string[], timeoutMs = 60_000) {
   const r = await run(['--json', ...args], { timeoutMs })
   if (r.code !== 0) throw new CuaError(r.code, (r.stderr || text(r)).trim())
   return JSON.parse(text(r))
@@ -56,18 +56,20 @@ export class CuaError extends Error {
   }
 }
 
-const ref = (handle: string) => (handle.includes(':') ? handle : `local:${handle}`)
-const bare = (handle: string) => handle.replace(/^local:/, '')
+export const ref = (handle: string) => (handle.includes(':') ? handle : `local:${handle}`)
+export const bare = (handle: string) => handle.replace(/^local:/, '')
 
-function assertOurs(handle: string, opts: VmOpts = {}) {
+export function assertOurs(handle: string, opts: VmOpts = {}) {
   if (opts.adopted) return
   if (!bare(handle).startsWith(cuaPrefix()))
     throw new Error(`refusing to touch ${handle}: Cubicle only manages sandboxes named ${cuaPrefix()}*`)
 }
 
 /** The daemon's own record of the sandbox; created_at + image digest identify this exact VM. */
-function sandboxRecord(handle: string): any | null {
-  const file = `${process.env.HOME}/.cua/sandboxes/${bare(handle)}.json`
+export const cuaStateDir = () => process.env.CUBICLE_CUA_STATE_DIR ?? `${process.env.HOME}/.cua/sandboxes`
+
+export function sandboxRecord(handle: string): any | null {
+  const file = `${cuaStateDir()}/${bare(handle)}.json`
   if (!existsSync(file)) return null
   try {
     return JSON.parse(readFileSync(file, 'utf8'))
@@ -82,8 +84,8 @@ export function cuaUid(handle: string): string | null {
 }
 
 export class CuaTransport implements Transport {
-  readonly home = '/home/cua'
-  readonly display = ':1'
+  readonly home: string = '/home/cua'
+  readonly display: string = ':1'
   constructor(readonly id: string) {}
 
   async sh(cmd: string, timeoutMs = 30_000) {
@@ -134,7 +136,9 @@ export class CuaTransport implements Transport {
 }
 
 export class CuaBackend implements Backend {
-  readonly kind = 'cua-qemu'
+  readonly kind: string = 'cua-qemu'
+  /** How long a booted guest gets to answer before start() gives up. */
+  protected bootTimeoutMs = 180_000
 
   async create(name: string): Promise<Created> {
     assertOurs(name)
@@ -194,7 +198,7 @@ export class CuaBackend implements Backend {
   async start(handle: string) {
     await cuaJson(['spaces', 'start', ref(handle)], 5 * 60_000)
     const t = new CuaTransport(handle)
-    const deadline = Date.now() + 180_000
+    const deadline = Date.now() + this.bootTimeoutMs
     let rejectedSince = 0
     let why = 'its guest never answered'
     while (Date.now() < deadline) {

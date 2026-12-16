@@ -202,7 +202,7 @@ export class Lifecycle {
     if (this.opts.dryRun) return void out.push({ computer: c.name, action: 'would_sleep', why })
     // The VM may already be off (stopped outside Cubicle); then only the ledger changes.
     const st = c.cua_id ? await this.svc.backendOf(c).status(c.cua_id) : { status: 'missing' as const }
-    if (st.status === 'running') await this.svc.stop(ADMIN, c.id, { actor: 'cubicle-sweep', reason: why })
+    if (st.status === 'running') await this.svc.stop(ADMIN, c.id, { actor: 'cubicle-sweep', reason: why, sleep: true })
     else if (st.status === 'stopped') this.ledger.updateComputer(c.id, { state: 'stopped' })
     out.push({ computer: c.name, action: 'slept', why })
   }

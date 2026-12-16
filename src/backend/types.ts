@@ -15,6 +15,11 @@ export interface Transport {
   screenshot(): Promise<Uint8Array>
   /** URL where a human can see and drive the desktop. */
   viewerUrl(): Promise<string>
+  /** Desktop input for computers without X (macOS); the Linux computers use xdotool over sh(). */
+  click?(x: number, y: number): Promise<void>
+  drag?(x1: number, y1: number, x2: number, y2: number): Promise<void>
+  typeText?(text: string): Promise<void>
+  key?(chord: string): Promise<void>
   /** Run a shell command with streaming stdin/stdout (profile archives). */
   spawn?(cmd: string, stdin?: ReadableStream<Uint8Array>): Bun.Subprocess<any, 'pipe', 'pipe'>
 }
@@ -63,6 +68,10 @@ export interface Backend {
   backup?(handle: string, dir: string, opts?: VmOpts): Promise<BackupResult>
   /** Read-only look at an existing VM for `cubicle adopt`: never starts, stops or writes to it. */
   inspect?(handle: string): Promise<Inspected>
+  /** Sleep that keeps memory (suspend), where the backend has it; otherwise the sweep stops the computer. */
+  suspend?(handle: string, opts?: VmOpts): Promise<void>
+  /** Whether this backend is the one for an existing VM, so adopt can pick it without --backend. */
+  owns?(handle: string): boolean
   /** Create a computer named name from a backup directory. */
   restore?(dir: string, name: string): Promise<Created>
 }

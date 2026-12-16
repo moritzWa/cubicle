@@ -89,7 +89,8 @@ until then. You manage them all from the CLI: `cubicle computers`, `share`, `rel
 `CUBICLE_BACKEND=e2b`.
 
 Details: [ownership and identity](docs/ownership.md), [backups](docs/recovery.md),
-[browser profiles](docs/browser-profiles.md), [ledger format](docs/ledger.md).
+[browser profiles](docs/browser-profiles.md), [ledger format](docs/ledger.md),
+[macOS computers](docs/macos.md).
 
 Then ask Claude Code for something behind a login:
 

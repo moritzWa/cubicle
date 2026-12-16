@@ -70,6 +70,8 @@ for it.
   stop, backup and a forced erase.
 - `cubicle backup-register <computer> <dir>` records a backup made outside
   Cubicle, such as the copy taken before adopting.
+- macOS VMs (Cua's Lume runtime) are adopted the same way and are never
+  deleted by Cubicle; see [macos.md](macos.md).
 
 ## How an agent proves who it is
 

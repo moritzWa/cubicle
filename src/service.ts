@@ -261,14 +261,14 @@ export class Cubicle {
       throw new Error(`no agent ${owner}; leave --owner off to share it with every agent`)
     if (!NAME.test(opts.name)) throw new Error(`bad computer name "${opts.name}"`)
     if (this.ledger.computers({ owner }).some((c) => c.name === opts.name)) throw new Error(`${owner} already has a computer named "${opts.name}"`)
-    const kind = opts.backend ?? this.opts.defaultBackend
+    const kind = opts.backend ?? Object.entries(this.backends).find(([, b]) => b.owns?.(cuaId))?.[0] ?? this.opts.defaultBackend
     const backend = this.backends[kind]
     if (!backend?.inspect) throw new Error(`backend ${kind} cannot adopt existing VMs`)
     const taken = this.ledger.computers().find((c) => c.cua_id === cuaId || c.cua_id === `local:${cuaId}` || `local:${c.cua_id}` === cuaId)
     if (taken) throw new Error(`${cuaId} is already in the ledger as ${taken.name} (${taken.id})`)
     const seen = await backend.inspect(cuaId)
     if (seen.status.status === 'missing') throw new Error(`no VM ${cuaId}`)
-    const handle = kind === 'cua-qemu' && !cuaId.includes(':') ? `local:${cuaId}` : cuaId
+    const handle = (kind === 'cua-qemu' || kind === 'cua-lume') && !cuaId.includes(':') ? `local:${cuaId}` : cuaId
     const profiles: Profile[] = opts.profile
       ? [{
           name: opts.profile.name ?? 'default',
@@ -360,16 +360,18 @@ export class Cubicle {
   }
 
   /** Power off, keeping the disk. */
-  async stop(caller: Caller, ref?: string, opts: { actor?: string; reason?: string } = {}) {
+  async stop(caller: Caller, ref?: string, opts: { actor?: string; reason?: string; sleep?: boolean } = {}) {
     const c = this.resolve(caller, ref)
     if (caller.kind === 'agent' && c.owner === SHARED) this.takeClaim(caller, c)
     await this.locks.run(c.id, async () => {
       const cur = this.recheck(caller, c)
       if (cur.state === 'archived') return
-      if (cur.cua_id) await this.backend(cur).stop(cur.cua_id, { adopted: cur.adopted })
+      const backend = this.backend(cur)
+      const suspend = opts.sleep && backend.suspend
+      if (cur.cua_id) await (suspend ? backend.suspend!(cur.cua_id, { adopted: cur.adopted }) : backend.stop(cur.cua_id, { adopted: cur.adopted }))
       this.transports.delete(c.id)
       this.ledger.updateComputer(c.id, { state: 'stopped' })
-      this.ledger.log(opts.actor ?? actorName(caller), c.id, 'stopped', opts.reason ?? '')
+      this.ledger.log(opts.actor ?? actorName(caller), c.id, 'stopped', `${suspend ? 'suspended' : ''}${suspend && opts.reason ? ': ' : ''}${opts.reason ?? ''}`)
     })
     return this.ledger.computer(c.id)!
   }
