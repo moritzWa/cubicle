@@ -63,8 +63,11 @@ locked vault comes back as `needs_human` rather than hanging. Details: [secrets]
 - **On your Mac (default).** Each computer is a QEMU VM. Its traffic leaves through your
   Mac, so sites see your normal home IP instead of a datacenter one. No account, no bill.
 - **In the cloud (optional).** `CUBICLE_BACKEND=e2b` runs the same tools on an
-  [E2B](docs/e2b.md) desktop sandbox, so agents keep working while your Mac is closed.
-  These use E2B's datacenter IP today; routing their traffic through your Mac is coming.
+  [E2B](docs/e2b.md) desktop sandbox, so their work doesn't run on your Mac. Their browser
+  traffic goes out through your Mac by default (an outbound tunnel the Mac opens), so
+  sites see your home IP, and browsing pauses while the Mac sleeps. It never falls back to
+  the datacenter IP. `cubicle egress <computer> direct` opts a computer out.
+  [How it works](docs/egress.md).
 
 A home IP is not a guarantee against bot checks. It just means sites see the same address
 you browse from.
@@ -134,7 +137,7 @@ Checked against each product's docs on 2026-12-15.
 | who drives it | your coding agent over MCP, any model | Grok Bot's own agent, no model picker | your agents through Cua's tools, and you | your code (Playwright, Stagehand) |
 | price | free, Apache-2.0 | X Subscription Premium or higher | free plan, Pro from $15/mo | free tier, then $20 or $99/mo plus usage |
 | runs on | a VM on your Mac, or E2B | xAI's cloud | your Mac, your machines, your cloud | Browserbase's cloud, browser only |
-| IP that sites see | your home IP (local); datacenter on E2B for now | shared datacenter IPs, or routed through your desktop | the machine it runs on | datacenter, or residential proxies at $12/GB |
+| IP that sites see | your home IP (local, and E2B through your Mac) | shared datacenter IPs, or routed through your desktop | the machine it runs on | datacenter, or residential proxies at $12/GB |
 | 1Password | your `op` CLI, any account type, model sees only `pasted` | personal and Family accounts, you approve each login | Teleport signed-in apps with Touch ID | Agentic Autofill |
 | payments | no saved card: the agent hands you the checkout | a saved card pays without asking; don't save it to approve each one | not covered | not covered |
 | one agent per computer | yes, others get "not found" | one computer shared by all your Bots | every agent on your account sees every Space | one browser per session |

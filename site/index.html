@@ -96,7 +96,7 @@
     </div>
     <div class="tile">
       <h3>In the cloud</h3>
-      <p><code>CUBICLE_BACKEND=e2b</code> runs the same tools on an <a href="https://github.com/moritzWa/cubicle/blob/main/docs/e2b.md">E2B</a> sandbox, so agents keep working while your Mac is closed. These use E2B's datacenter IP today; routing them through your Mac is coming.</p>
+      <p><code>CUBICLE_BACKEND=e2b</code> runs the same tools on an <a href="https://github.com/moritzWa/cubicle/blob/main/docs/e2b.md">E2B</a> sandbox, so their work doesn't run on your Mac. Their browser traffic goes out through your Mac by default, so sites see your home IP, and browsing pauses while the Mac sleeps rather than fall back to the datacenter IP. <code>cubicle egress &lt;computer&gt; direct</code> opts out. <a href="https://github.com/moritzWa/cubicle/blob/main/docs/egress.md">How it works</a>.</p>
     </div>
   </div>
   <p class="note">A home IP is not a guarantee against bot checks. It means sites see the address you browse from.</p>
@@ -112,7 +112,7 @@
         <tr><td>Who drives it</td><td><b>your coding agent over MCP, any model</b></td><td>Grok Bot's own agent, no model picker</td><td>your agents through Cua's tools, and you</td><td>your code (Playwright, Stagehand)</td></tr>
         <tr><td>Price</td><td><b>free, Apache-2.0</b></td><td>X Subscription Premium or higher</td><td>free plan, Pro from $15/mo</td><td>free tier, then $20 or $99/mo plus usage</td></tr>
         <tr><td>Runs on</td><td>a VM on your Mac, or E2B</td><td>xAI's cloud</td><td>your Mac, your machines, your cloud</td><td>Browserbase's cloud, browser only</td></tr>
-        <tr><td>IP that sites see</td><td>your home IP (local); datacenter on E2B for now</td><td>shared datacenter IPs, or routed through your desktop</td><td>the machine it runs on</td><td>datacenter, or residential proxies at $12/GB</td></tr>
+        <tr><td>IP that sites see</td><td>your home IP (local, and E2B through your Mac)</td><td>shared datacenter IPs, or routed through your desktop</td><td>the machine it runs on</td><td>datacenter, or residential proxies at $12/GB</td></tr>
         <tr><td>1Password</td><td><b>your <code>op</code> CLI, any account type; the model sees only "pasted"</b></td><td>personal and Family accounts, you approve each login</td><td>Teleport signed-in apps with Touch ID</td><td>Agentic Autofill</td></tr>
         <tr><td>Payments</td><td><b>no saved card: the agent hands you the checkout</b></td><td>a saved card pays without asking; don't save it to approve each one</td><td>not covered</td><td>not covered</td></tr>
         <tr><td>One agent per computer</td><td><b>yes, others get "not found"</b></td><td>one computer shared by all your Bots</td><td>every agent on your account sees every Space</td><td>one browser per session</td></tr>
