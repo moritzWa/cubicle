@@ -5,11 +5,11 @@
  */
 import { getDomain } from 'tldts'
 
-export type ItemRef = { id: string; title: string; urls: string[] }
+export type ItemRef = { id: string; title: string; urls: string[]; vault?: string }
 
 /** Runs `op`, bounded: a biometric prompt nobody answers must not hang the agent. */
 const op = async (args: string[], timeoutMs = 20_000): Promise<string> => {
-  const proc = Bun.spawn(['op', ...args], { stdout: 'pipe', stderr: 'pipe' })
+  const proc = Bun.spawn([process.env.CUBICLE_OP ?? 'op', ...args], { stdout: 'pipe', stderr: 'pipe', env: { ...process.env } })
   const timer = setTimeout(() => proc.kill(), timeoutMs)
   const [out, err, code] = await Promise.all([
     new Response(proc.stdout).text(),
@@ -45,6 +45,7 @@ export async function listItems(): Promise<ItemRef[]> {
   return raw.map((i: any) => ({
     id: i.id,
     title: i.title,
+    vault: i.vault?.name,
     urls: (i.urls ?? []).map((u: any) => u.href).filter(Boolean),
   }))
 }

@@ -6,7 +6,7 @@
 
 An MCP server that gives every Claude Code, Codex, Cursor or OpenCode agent its own
 computer. It signs in from your 1Password without seeing the passwords, browses from your
-home IP, and stops for you at checkout.
+home IP, and card details need your Touch ID.
 
 [![license](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
 [![evals](https://img.shields.io/badge/evals-38%2F41-brightgreen)](docs/evals.md)
@@ -22,7 +22,7 @@ home IP, and stops for you at checkout.
 | [desktop](docs/evals.md) | **7/7** | files, editor, terminal, archives, LibreOffice |
 | [vs raw Cua Spaces](#against-raw-cua-spaces) | **3/3** vs 1/3 | same agent, same tasks: web, stay logged in, isolation |
 
-<img src="docs/demo.gif" width="800" alt="An OpenCode agent on the left signs in from 1Password and stops at checkout on the computer it drives on the right">
+<img src="docs/demo.gif" width="800" alt="An OpenCode agent on the left signs in from 1Password on the computer it drives on the right">
 
 </div>
 
@@ -33,8 +33,8 @@ home IP, and stops for you at checkout.
 - **Reconnect, never replace.** A new session gets the same computer back. If that VM is broken, Cubicle says so instead of handing over a fresh, empty one.
 - **Share on purpose.** A shared computer, such as one with your own signed-in browser, is claimed by one agent at a time.
 
-When a page needs a human, `computer_takeover` opens the same desktop in the Cua viewer.
-You clear the CAPTCHA, the agent carries on. Works with any MCP client: Claude Code,
+When a page needs a human, like a Cloudflare check or a CAPTCHA, `computer_takeover` opens the
+same desktop in the Cua viewer. You clear it, the agent carries on. Works with any MCP client: Claude Code,
 Codex, Cursor, OpenCode.
 
 ## Recommended setup: 1Password, and you approve payments
@@ -50,10 +50,14 @@ This is how we run our own agents.
    Cubicle picks the item whose URL matches the page's domain, types the value, and the
    model gets back only `{ status: "pasted", label, chars }`. A password only goes into a
    password field. No item for the domain means refused, which also stops phishing pages.
-3. **Keep your cards out of that vault.** `computer_paste` types usernames, passwords and
-   one-time codes, never card numbers. When the agent reaches a checkout it calls
-   `computer_takeover`. You check the total in the viewer and pay yourself, and the agent
-   carries on from the receipt.
+3. **Card details need your Touch ID.** Keep cards and bank logins in a vault the service
+   account cannot read, say "Finance". At checkout the agent calls
+   `computer_paste({ from: "1password", field: "card_number" })`, then `card_expiry` and
+   `card_cvc`. Each one reads the card through the 1Password app, never the service
+   account, so your Mac asks for Touch ID and you see which card and which site. Say no
+   and the agent gets `{ status: "denied" }` with nothing typed. Approve and it gets
+   `{ status: "pasted", label, chars, approved: "touch_id" }`; the number never reaches the
+   model. Every ask, approval and denial is in `cubicle events`.
 
 Without a service account, `op` asks for Touch ID through the 1Password app instead; a
 locked vault comes back as `needs_human` rather than hanging. Details: [secrets](docs/secrets.md).
@@ -139,7 +143,7 @@ Checked against each product's docs on 2026-12-15.
 | runs on | a VM on your Mac, or E2B | xAI's cloud | your Mac, your machines, your cloud | Browserbase's cloud, browser only |
 | IP that sites see | your home IP (local, and E2B through your Mac) | shared datacenter IPs, or routed through your desktop | the machine it runs on | datacenter, or residential proxies at $12/GB |
 | 1Password | your `op` CLI, any account type, model sees only `pasted` | personal and Family accounts, you approve each login | Teleport signed-in apps with Touch ID | Agentic Autofill |
-| payments | no saved card: the agent hands you the checkout | a saved card pays without asking; don't save it to approve each one | not covered | not covered |
+| payments | card details need your Touch ID, every time | a saved card pays without asking; don't save it to approve each one | not covered | not covered |
 | one agent per computer | yes, others get "not found" | one computer shared by all your Bots | every agent on your account sees every Space | one browser per session |
 | reach it from your phone, Slack, X | no | yes | no | no |
 
@@ -176,7 +180,7 @@ model. Persistence costs disk. Method, prompts and harness:
 | `computer_navigate` | open a URL |
 | `computer_shell` | run a command in the computer |
 | `computer_browser`, `computer_profile_note` | pick a named persistent Chromium profile; record what it is signed into |
-| `computer_paste` | type a secret into the focused field without the model seeing it |
+| `computer_paste` | type a secret into the focused field without the model seeing it; cards need your Touch ID |
 | `computer_stash_list` | names of locally stashed values, never the values |
 | `computer_upload_file`, `computer_download_file` | move files between your Mac and the computer |
 | `computer_takeover` | a URL where you drive the same desktop yourself |

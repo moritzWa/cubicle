@@ -27,7 +27,7 @@
 <section class="hero">
   <img class="logo" src="logo.svg" alt="cubicle" width="347" height="180">
   <h1>A computer for your coding agent.<br>Already logged in as you.</h1>
-  <p class="lede">Every Claude Code, Codex, Cursor or OpenCode agent gets its own computer. It signs in from your 1Password without seeing the passwords, browses from your home IP, and stops for you at checkout.</p>
+  <p class="lede">Every Claude Code, Codex, Cursor or OpenCode agent gets its own computer. It signs in from your 1Password without seeing the passwords, browses from your home IP, and card details need your Touch ID.</p>
   <div class="ctas">
     <a class="btn primary" href="https://github.com/moritzWa/cubicle">View on GitHub</a>
     <a class="btn" href="#start">Quickstart</a>
@@ -55,7 +55,7 @@
     </div>
     <div class="tile">
       <h3>You take over</h3>
-      <p><code>computer_takeover</code> opens the same desktop in the Cua viewer. Clear the CAPTCHA or the passkey prompt by hand, and the agent carries on.</p>
+      <p><code>computer_takeover</code> opens the same desktop in the Cua viewer. Clear the Cloudflare check, CAPTCHA or passkey prompt by hand, and the agent carries on.</p>
     </div>
     <div class="tile">
       <h3>Shared computers</h3>
@@ -82,8 +82,8 @@
       <p>The agent calls <code>computer_paste</code> with <code>field: "password"</code>, then <code>"otp"</code>. Cubicle picks the item matching the page's domain and types it. The model gets back <code>{status: "pasted"}</code>.</p>
     </div>
     <div class="tile">
-      <h3>3. You pay</h3>
-      <p>Cards stay out of the agents' vault, and <code>computer_paste</code> never types card numbers. At checkout the agent calls <code>computer_takeover</code>. You check the total, pay, and the agent carries on.</p>
+      <h3>3. Card details need your Touch ID</h3>
+      <p>Cards live in a vault the service account cannot read. At checkout the agent calls <code>computer_paste</code> with <code>field: "card_number"</code>, and your Mac asks for Touch ID, naming the card and the site. Say no and nothing is typed. The model only ever sees <code>{status: "pasted"}</code> or <code>{status: "denied"}</code>.</p>
     </div>
   </div>
   <p class="note">Without a service account, <code>op</code> asks for Touch ID instead. A password only goes into a password field, and a page with no matching item is refused, which also stops phishing pages. <a href="https://github.com/moritzWa/cubicle/blob/main/docs/secrets.md">Secrets</a>.</p>
@@ -114,7 +114,7 @@
         <tr><td>Runs on</td><td>a VM on your Mac, or E2B</td><td>xAI's cloud</td><td>your Mac, your machines, your cloud</td><td>Browserbase's cloud, browser only</td></tr>
         <tr><td>IP that sites see</td><td>your home IP (local, and E2B through your Mac)</td><td>shared datacenter IPs, or routed through your desktop</td><td>the machine it runs on</td><td>datacenter, or residential proxies at $12/GB</td></tr>
         <tr><td>1Password</td><td><b>your <code>op</code> CLI, any account type; the model sees only "pasted"</b></td><td>personal and Family accounts, you approve each login</td><td>Teleport signed-in apps with Touch ID</td><td>Agentic Autofill</td></tr>
-        <tr><td>Payments</td><td><b>no saved card: the agent hands you the checkout</b></td><td>a saved card pays without asking; don't save it to approve each one</td><td>not covered</td><td>not covered</td></tr>
+        <tr><td>Payments</td><td><b>card details need your Touch ID, every time</b></td><td>a saved card pays without asking; don't save it to approve each one</td><td>not covered</td><td>not covered</td></tr>
         <tr><td>One agent per computer</td><td><b>yes, others get "not found"</b></td><td>one computer shared by all your Bots</td><td>every agent on your account sees every Space</td><td>one browser per session</td></tr>
         <tr><td>From your phone, Slack, X</td><td>no</td><td><b>yes</b></td><td>no</td><td>no</td></tr>
       </tbody>

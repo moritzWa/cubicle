@@ -18,7 +18,8 @@ import { currentUrl, focusedElement, pageFields, waitForPage } from '../src/acce
 import { paste } from '../src/paste'
 import { listValues } from '../src/stash'
 import { makeService } from '../src/setup'
-import { callerFromToken, type Caller } from '../src/identity'
+import { actorName, callerFromToken, type Caller } from '../src/identity'
+import { CARD_FIELDS } from '../src/config'
 import { SHARED } from '../src/ledger'
 import { ensureBrowser, checkProfileName } from '../src/browser'
 import type { Vm } from '../src/vm'
@@ -341,23 +342,29 @@ server.registerTool(
     description:
       'Type a value into the focused field without ever seeing it. Click the field first.\n' +
       "from='1password': takes the item matching the page's domain (field: username | password | otp).\n" +
+      "Payment cards: field card_number | card_expiry (MM/YY) | card_exp_month | card_exp_year | card_cvc | card_name, on an https page; " +
+      "uses the user's default card, or item (title or id). Card fields, and logins in the user's approval vaults, ask the user for Touch ID on their Mac each time: " +
+      "status 'denied' means they said no or did not answer; do not retry unasked.\n" +
       "from='stash': a value the user stashed locally by name (see computer_stash_list).\n" +
       'Refuses if the focused element is not a text field, if a password would land somewhere that is not a password field, or if no 1Password item matches the domain.',
     inputSchema: {
       ...identity,
       from: z.enum(['1password', 'stash']),
-      field: z.enum(['username', 'password', 'otp']).optional(),
+      field: z.enum(['username', 'password', 'otp', ...CARD_FIELDS]).optional(),
+      item: z.string().optional().describe('1Password item title or id, e.g. which card to pay with. Optional.'),
       name: z.string().optional(),
     },
   },
   safe(async (a) =>
-    withBrowser(a, async (vm) => {
+    withBrowser(a, async (vm, c) => {
       if (a.from === 'stash') {
         if (!a.name) return text(JSON.stringify({ status: 'refused', reason: 'stash needs a name' }))
         return text(JSON.stringify(await paste(vm, { from: 'stash', name: a.name })))
       }
       if (!a.field) return text(JSON.stringify({ status: 'refused', reason: '1password needs a field' }))
-      return text(JSON.stringify(await paste(vm, { from: '1password', field: a.field })))
+      const actor = actorName(caller(a))
+      const audit = (action: string, detail: string) => svc.ledger.log(actor, c.id, action, detail)
+      return text(JSON.stringify(await paste(vm, { from: '1password', field: a.field, item: a.item }, { audit })))
     }),
   ),
 )
