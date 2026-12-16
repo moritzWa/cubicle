@@ -22,7 +22,7 @@ home IP, and stops for you at checkout.
 | [desktop](docs/evals.md) | **7/7** | files, editor, terminal, archives, LibreOffice |
 | [vs raw Cua Spaces](#against-raw-cua-spaces) | **3/3** vs 1/3 | same agent, same tasks: web, stay logged in, isolation |
 
-<img src="docs/demo.gif" width="800" alt="Claude Code on the left, the computer it drives on the right">
+<img src="docs/demo.gif" width="800" alt="An OpenCode agent on the left signs in from 1Password and stops at checkout on the computer it drives on the right">
 
 </div>
 
