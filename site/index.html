@@ -157,6 +157,7 @@ bun bin/cubicle.ts doctor        # checks cua and qemu (brew install qemu)
 
 claude mcp add cubicle -- bun $PWD/bin/mcp.ts</code></pre>
   <p>Agents do the rest themselves: each runs <code>cubicle agent token</code> once and passes the token on every call. Then ask for something behind a login. The first time, the agent hands you a takeover link. After that it starts signed in.</p>
+  <p>Give your agent the <a href="https://github.com/moritzWa/cubicle/blob/main/skills/cubicle-accounts/SKILL.md">cubicle-accounts skill</a>: how to reuse signed-in profiles, paste passwords and codes it never sees, hand you a CAPTCHA and check back by itself. <code>bun bin/cubicle.ts skill install</code> puts it in your Claude Code, OpenCode and Codex skills folders.</p>
   <p>There is no hosted service and no account.</p>
 </section>
 </main>

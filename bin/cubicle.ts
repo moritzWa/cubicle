@@ -29,6 +29,7 @@ ________________|_|________________
 
 const usage = `${LOGO}
 cubicle doctor [computer]              check the setup, and the IP each running computer's browser appears from
+cubicle skill install [--dir <path>]   install the cubicle-accounts skill for Claude Code, OpenCode and Codex
 
 Agents (run by an agent in its own shell):
 cubicle agent token [--name <agent>]   this session's identity token (same one every time)
@@ -115,6 +116,24 @@ if (cmd === 'egress-tunnel') {
     }
   }
   await runTunnel(id!, sandboxId!, host!, user!, state)
+  process.exit(0)
+}
+
+if (cmd === 'skill') {
+  if (rest[0] !== 'install') die('cubicle skill install [--dir <skills folder>]')
+  const { homedir } = await import('node:os')
+  const { existsSync, mkdirSync } = await import('node:fs')
+  const home = homedir()
+  const src = Bun.file(new URL('../skills/cubicle-accounts/SKILL.md', import.meta.url))
+  const custom = flag('--dir')
+  const roots = custom ? [custom] : [`${home}/.claude`, `${home}/.config/opencode`, `${home}/.codex`].filter(existsSync).map((r) => `${r}/skills`)
+  if (!roots.length) die('No ~/.claude, ~/.config/opencode or ~/.codex folder found. Pass --dir <skills folder>.')
+  for (const root of roots) {
+    const dir = `${root}/cubicle-accounts`
+    mkdirSync(dir, { recursive: true })
+    await Bun.write(`${dir}/SKILL.md`, src)
+    console.log(`installed ${dir}/SKILL.md`)
+  }
   process.exit(0)
 }
 

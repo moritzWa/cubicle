@@ -95,6 +95,18 @@ Agents do the rest themselves: each runs `cubicle agent token` once and passes t
 every call. Then ask for something behind a login. The first time, the agent hands you a
 takeover link. After that it starts signed in.
 
+## Skill for your agent
+
+[skills/cubicle-accounts](skills/cubicle-accounts/SKILL.md) teaches an agent how to work in
+your accounts: reuse named browser profiles, wait for shared computers, paste passwords,
+codes and cards through `computer_paste`, hand CAPTCHAs to you with `computer_takeover`
+and check back by itself, and verify results on the page. Install it for Claude Code,
+OpenCode and Codex:
+
+```bash
+bun bin/cubicle.ts skill install          # or copy skills/cubicle-accounts into your skills folder
+```
+
 ## How it works
 
 ```text
