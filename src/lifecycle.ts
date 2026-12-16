@@ -27,7 +27,7 @@ import { ADMIN } from './identity'
 import { newId, SHARED, UNASSIGNED, type Backup, type Computer } from './ledger'
 import type { Transport } from './backend/types'
 import type { Cubicle } from './service'
-import { fileSignals, sessionOf, type SessionSignals } from './signals'
+import { fileSignals, rawLeases, sessionOf, type SessionSignals } from './signals'
 import { browserRunning, closeBrowsers, cookieRows, exportProfiles, findProfiles, importProfiles, isWorkAccount, archiveRoot, listArchive } from './profiles'
 
 const HOUR = 3600_000
@@ -157,7 +157,9 @@ export class Lifecycle {
 
   private leaseLive(c: Computer) {
     const l = this.ledger.leaseOf(c.id)
-    return !!l && l.expires_at > Date.now()
+    if (l && l.expires_at > Date.now()) return true
+    // A session driving the VM directly through cua (space-lease) is using it too.
+    return (this.svc.opts.rawLeases ?? rawLeases)(c.cua_id, this.now()).length > 0
   }
 
   /** One pass over every computer. Returns what it did (or would do, dry run). */

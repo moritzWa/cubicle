@@ -55,4 +55,25 @@ export function fileSignals(wakeFile = remindersPath(), pausedFile = pausedPath(
   return { wakes: (s) => bySession.get(s) ?? [], paused: (s) => paused.has(s) }
 }
 
+/** A session using a macOS Space directly through cua, as ~/.claude/scripts/space-lease.py records it. */
+export type RawLease = { session: string; until: number; note: string }
+
+export const spaceLeasePath = () =>
+  process.env.CUBICLE_SPACE_LEASE_FILE ?? `${process.env.SPACE_LEASE_DIR ?? `${process.env.HOME}/.local/state/space-lease`}/leases.json`
+
+/** Live raw-cua leases on a VM ("local:<name>"), so Cubicle neither hands it out nor sleeps it under that session. */
+export function rawLeases(cuaId: string | null, at = Date.now(), file = spaceLeasePath()): RawLease[] {
+  if (!cuaId) return []
+  const bare = cuaId.replace(/^local:/, '')
+  const raw = readJson(file) ?? {}
+  const out: RawLease[] = []
+  for (const key of [`local:${bare}`, bare]) {
+    for (const [session, h] of Object.entries<any>(raw[key] ?? {})) {
+      const until = Number(h?.until) * 1000
+      if (until > at) out.push({ session, until, note: String(h?.note ?? '') })
+    }
+  }
+  return out
+}
+
 export const noSignals: SessionSignals = { wakes: () => [], paused: () => false }

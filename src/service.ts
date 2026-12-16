@@ -13,6 +13,7 @@ import { ComputerLocks } from './locks'
 import { actorName, opencodeSessionInfo, type Caller } from './identity'
 import { ComputerUnavailable, type Backend, type Transport } from './backend/types'
 import { Vm } from './vm'
+import { rawLeases, sessionOf, type RawLease } from './signals'
 import { backupRoot } from './paths'
 import { archiveRoot, closeBrowsers, exportProfiles, findProfiles, importProfiles, listArchive } from './profiles'
 
@@ -21,6 +22,17 @@ export class AdminOnly extends Error {}
 export class AdoptedProtected extends Error {}
 
 /** A shared computer another agent holds right now. */
+/** Busy because another session uses the VM directly through cua; computer_claim with wait_seconds waits it out like a claim. */
+export class RawBusy extends Error {
+  constructor(readonly computer: Computer, leases: RawLease[]) {
+    const l = leases.sort((a, b) => b.until - a.until)[0]!
+    super(
+      `${computer.name} is busy: session ${l.session} is using it directly through cua${l.note ? ` ("${l.note}")` : ''}, lease until ${new Date(l.until).toISOString()}. ` +
+        'Wait for it with computer_claim (wait_seconds), or use a computer of your own (computer_create).',
+    )
+  }
+}
+
 export class Busy extends Error {
   constructor(
     readonly computer: Computer,
@@ -58,6 +70,8 @@ export type ServiceOpts = {
   /** Clock and sleep, injectable for tests. */
   now?: () => number
   sleep?: (ms: number) => Promise<void>
+  /** Live raw-cua leases on a VM (space-lease.py); injectable for tests. */
+  rawLeases?: (cuaId: string | null, at: number) => RawLease[]
   /** Title and gone-ness of the session behind an agent id. Default: OpenCode's history database. */
   sessionInfo?: (agentId: string) => { title: string | null; gone: boolean }
 }
@@ -158,6 +172,10 @@ export class Cubicle {
 
   /** Take or renew the caller's claim on a shared computer, or throw Busy. */
   private takeClaim(caller: Caller & { kind: 'agent' }, c: Computer) {
+    // A session driving the VM directly through cua (space-lease) holds it too, until it moves to Cubicle claims.
+    const mine = sessionOf(caller.agentId)
+    const raw = (this.opts.rawLeases ?? rawLeases)(c.cua_id, this.now()).filter((l) => l.session !== mine)
+    if (raw.length && this.ledger.claimOf(c.id)?.holder !== caller.agentId) throw new RawBusy(c, raw)
     const r = this.ledger.claim(c.id, caller.agentId, {
       now: this.now(),
       idleMs: this.claimIdleMs,
@@ -183,7 +201,7 @@ export class Cubicle {
         const r = this.takeClaim(caller, this.ledger.computer(c.id)!)
         return { computer: c, claim: r.claim as Claim | null, renewed: r.renewed, waitedMs: this.now() - start }
       } catch (e) {
-        if (!(e instanceof Busy) || this.now() >= deadline) throw e
+        if (!(e instanceof Busy || e instanceof RawBusy) || this.now() >= deadline) throw e
         await (this.opts.sleep ?? Bun.sleep)(Math.min(2000, Math.max(1, deadline - this.now())))
       }
     }

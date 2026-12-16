@@ -33,13 +33,13 @@ class FakeLume extends FakeBackend {
   }
 }
 
-function world() {
+function world(leases: Record<string, { session: string; until: number; note: string }[]> = {}) {
   const home = mkdtempSync(join(tmpdir(), 'cubicle-lume-'))
   const ledger = new Ledger(join(home, 'ledger.db'), join(home, 'ledger.json'))
   const linux = new FakeBackend()
   const mac = new FakeLume()
   let clock = Date.now()
-  const svc = new Cubicle(ledger, { fake: linux, 'fake-lume': mac }, { defaultBackend: 'fake', prefix: 'cubicle-test-', now: () => clock })
+  const svc = new Cubicle(ledger, { fake: linux, 'fake-lume': mac }, { defaultBackend: 'fake', prefix: 'cubicle-test-', now: () => clock, rawLeases: (id) => (id ? leases[id] ?? [] : []) })
   const agent = (name: string) => callerFromToken(ledger, issueToken(ledger, { name }).token, {})
   return { home, ledger, svc, linux, mac, agent, tick: (ms: number) => (clock += ms) }
 }
@@ -82,6 +82,24 @@ describe('macOS computers in the service', () => {
     expect(w.mac.calls).not.toContain('stop mac:office')
     expect(w.ledger.computer(c.id)!.state).toBe('stopped')
     expect(w.ledger.events(c.id).filter((e) => e.action === 'stopped').at(-1)!.detail).toMatch(/^suspended/)
+  })
+
+  test('a session using the Mac directly through cua (space-lease) keeps it: no claim for others, no sleep', async () => {
+    const leases: Record<string, any[]> = {}
+    const w = world(leases)
+    w.mac.addExisting('mac:office', 'running')
+    const c = await w.svc.adopt(ADMIN, 'mac:office', { name: 'office-mac' })
+    leases['mac:office'] = [{ session: 'ses_raycast', until: Date.now() + 3 * 60 * 60_000, note: 'Timeglass QA' }]
+    const A = w.agent('a')
+    await expect(w.svc.start(A, 'office-mac')).rejects.toThrow(/session ses_raycast is using it directly through cua \("Timeglass QA"\)/)
+    // The raw user's own Cubicle identity is not blocked by its own lease.
+    const own = callerFromToken(w.ledger, w.ledger.issueAgent('opencode:ses_raycast', 'ses_raycast', 'ses_raycast').token, {})
+    await w.svc.start(own, 'office-mac')
+    w.svc.release(own, 'office-mac')
+    const lc = new Lifecycle(w.svc, { now: () => Date.now() + 2 * 60 * 60_000, signals: { wakes: () => [], paused: () => false }, nightlyWindow: [0, 0] })
+    expect(await lc.sweep()).toEqual([])
+    expect(w.mac.calls.filter((x) => /suspend|stop/.test(x))).toEqual([])
+    expect(w.ledger.computer(c.id)!.state).toBe('running')
   })
 
   test('an adopted Mac is never erased, archived or recreated', async () => {

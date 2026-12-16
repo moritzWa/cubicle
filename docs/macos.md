@@ -12,6 +12,11 @@ Virtualization) the same way it manages its Linux VMs, with these limits in v1:
 - **Shared and claimed.** Like any adopted computer it starts out shared:
   agents see it in `computer_list` and claim it with any tool call or
   `computer_claim`; one agent at a time.
+- **Raw cua users count as holders.** A session that drives the VM directly
+  through cua holds a lease in `~/.local/state/space-lease/leases.json`
+  (`~/.claude/scripts/space-lease.py`). While another session's lease is live,
+  Cubicle answers busy instead of claiming the VM, and the sweep does not sleep
+  it. `computer_claim` with `wait_seconds` waits such a lease out too.
 - **Start, stop, sleep.** A tool call on a stopped or suspended Mac boots or
   resumes it (up to 6 minutes for the guest to answer). `computer_stop` syncs
   the guest disk and powers off. The lifecycle sweep sleeps an idle Mac by
