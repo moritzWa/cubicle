@@ -22,7 +22,7 @@ home IP, and card details need your Touch ID.
 | [desktop](docs/evals.md) | **7/7** | files, editor, terminal, archives, LibreOffice |
 | [vs raw Cua Spaces](#against-raw-cua-spaces) | **3/3** vs 1/3 | same agent, same tasks: web, stay logged in, isolation |
 
-<img src="docs/demo.gif" width="800" alt="An OpenCode agent on the left signs in from 1Password on the computer it drives on the right">
+<img src="docs/demo.gif" width="800" alt="Grok Bot compared with Cubicle, then an OpenCode agent signs in from 1Password on the computer it drives, the model seeing only pasted">
 
 </div>
 
