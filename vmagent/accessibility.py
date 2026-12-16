@@ -5,9 +5,12 @@ os.environ.setdefault('DISPLAY', ':0')
 import pyatspi
 
 def chrome():
+    wanted = os.environ.get('CUBICLE_BROWSER_PID')
     for app in pyatspi.Registry.getDesktop(0):
         # 'hrom' matches both Google Chrome and Chromium
         if app and 'hrom' in (app.name or ''):
+            if wanted and app.get_process_id() != int(wanted):
+                continue
             return app
 
 def walk(node, depth=0):

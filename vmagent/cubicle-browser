@@ -1,12 +1,15 @@
 #!/usr/bin/env bash
 # cubicle-browser: the only way Cubicle starts a browser inside a computer.
 #
-# Every browser runs on a named persistent profile under ~/.cubicle/profiles,
+# Every browser runs on a named persistent profile under ~/.cubicle/profiles
+# (or an alias to its adopted original directory),
 # one Chromium instance per profile, never a throwaway profile. Cookies are
 # stored with --password-store=basic so they decrypt after a restore onto a
 # different VM (no keyring to unlock). See docs/browser-profiles.md.
 #
 #   cubicle-browser version
+#   cubicle-browser register <profile> <path>  safely alias a recorded profile path
+#   cubicle-browser selected                 durable selected profile name
 #   cubicle-browser start <profile> [url]   start the profile's Chromium (or reuse it) and open url
 #   cubicle-browser stop <profile>          close its windows so Chromium quits cleanly and flushes cookies
 #   cubicle-browser stop-all
@@ -14,7 +17,7 @@
 #   cubicle-browser path <profile>
 #   cubicle-browser dump <profile> <url>    headless --dump-dom on the profile (checks only; profile must be closed)
 set -u
-VERSION=5
+VERSION=8
 ROOT="${CUBICLE_PROFILES:-$HOME/.cubicle/profiles}"
 CHROMIUM="${CUBICLE_CHROMIUM:-/usr/bin/chromium}"
 PINNED_FILE=/etc/cubicle/chromium-version
@@ -24,16 +27,55 @@ die() { echo "cubicle-browser: $*" >&2; exit 1; }
 
 profile_dir() {
   [[ "${1:-}" =~ ^[a-z0-9][a-z0-9_-]{0,62}$ ]] || die "bad profile name '${1:-}' (lowercase letters, digits, - and _)"
-  echo "$ROOT/$1"
+  readlink -m "$ROOT/$1"
+}
+
+# Adopted profiles keep their original directory. Never replace a conflicting
+# alias or directory: it may contain a newer login. Symlinks are aliases only.
+register() {
+  local name="$1" path="$2" alias
+  profile_dir "$name" >/dev/null || exit 1
+  [[ "$path" == "$HOME/"* ]] || die "profile must be inside the guest home"
+  alias="$ROOT/$name"
+  mkdir -p "$ROOT"
+  if [ -e "$alias" ] || [ -L "$alias" ]; then
+    [ "$(readlink -m "$alias")" = "$(readlink -m "$path")" ] || die "profile $name already points elsewhere; preserve both profiles and choose explicitly"
+  elif [ "$alias" != "$path" ]; then
+    [ -d "$path" ] || die "recorded profile directory is missing; refusing a new empty login"
+    ln -s "$path" "$alias"
+  fi
+  echo registered
+}
+
+select_profile() {
+  mkdir -p "$ROOT"
+  printf '%s\n' "$1" >"$ROOT/.selected.tmp"
+  mv "$ROOT/.selected.tmp" "$ROOT/.selected"
 }
 
 # PID of the main (browser) process using this profile dir, if any.
 main_pid() {
   local dir="$1"
-  ps -eo pid=,args= | awk -v d="--user-data-dir=$dir" '
-    index($0, d) && $0 !~ /--type=/ {
-      n = split($0, a, " "); for (i = 2; i <= n; i++) if (a[i] == d) { print $1; exit }
-    }'
+  # Use ps, as the original launcher did. Resolve aliases on both sides so a
+  # Chromium launched before registration is reused, never opened twice.
+  ps -eo pid=,args= | python3 -c '
+import os, sys
+for line in sys.stdin:
+    args = line.split()
+    if len(args) < 2 or "chrom" not in os.path.basename(args[1]) or any(a.startswith("--type=") for a in args): continue
+    if any(a.startswith("--user-data-dir=") and os.path.realpath(a.split("=", 1)[1]) == os.path.realpath(sys.argv[1]) for a in args[2:]):
+        print(args[0]); break
+' "$dir"
+}
+
+activate() {
+  local window active
+  active=$(xdotool getactivewindow getwindowpid 2>/dev/null)
+  # Preserve the focused field, popup or selected tab of this profile.
+  [ "$active" != "$1" ] || return 0
+  window=$(wmctrl -lp 2>/dev/null | awk -v p="$1" '$3 == p {print $1; exit}')
+  [ -n "$window" ] || return 1
+  xdotool windowactivate --sync "$window"
 }
 
 check_pin() {
@@ -72,6 +114,8 @@ start() {
   if [ -n "$pid" ]; then
     # Already running: hand the URL to the same instance (Chromium forwards it).
     [ -n "$url" ] && "$CHROMIUM" $(flags "$dir") "$url" </dev/null >/dev/null 2>&1 &
+    select_profile "$name"
+    activate "$pid" || die "profile $name has no usable browser window"
     echo "running $name $pid"
     return 0
   fi
@@ -83,7 +127,7 @@ start() {
   for _ in $(seq 1 40); do
     pid=$(main_pid "$dir")
     # SingletonLock is a symlink to "hostname-pid" that never resolves, so test -L, not -e.
-    [ -n "$pid" ] && [ -L "$dir/SingletonLock" ] && { echo "started $name $pid"; return 0; }
+    [ -n "$pid" ] && [ -L "$dir/SingletonLock" ] && activate "$pid" && { select_profile "$name"; echo "started $name $pid"; return 0; }
     sleep 0.25
   done
   die "Chromium did not start on profile $name; see $ROOT/$name.log"
@@ -134,6 +178,8 @@ dump() {
 
 case "${1:-}" in
   version) echo "$VERSION" ;;
+  selected) [ ! -f "$ROOT/.selected" ] || cat "$ROOT/.selected" ;;
+  register) shift; [ $# -eq 2 ] || die "usage: register <profile> <path>"; register "$1" "$2" ;;
   start) shift; [ $# -ge 1 ] || die "usage: start <profile> [url]"; start "$@" ;;
   stop) shift; [ $# -eq 1 ] || die "usage: stop <profile>"; stop "$1" ;;
   stop-all) for p in $(status | awk '{print $1}'); do stop "$p"; done ;;

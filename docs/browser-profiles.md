@@ -20,6 +20,45 @@ on a named profile under `/home/cua/.cubicle/profiles/<name>`:
   `computer_profile_note` records which sites and accounts a profile is
   signed into and when a login was last verified (labels only).
 
+## Reuse a login, not just a VM
+
+Persistent local Linux computers use QEMU disks, not gVisor Spaces. Past
+gVisor stop/start cycles lost the guest home, including browser profiles;
+choosing the same Space name could not recover those deleted files.
+
+Before navigating or logging in, call `computer_list` and find the existing
+computer and profile by its site/account labels. Claim a shared computer; if
+busy, wait for its holder. Then call `computer_browser` with that exact profile
+name. Do not create a task-named profile for a site already recorded elsewhere.
+Labels are discovery hints, not proof a site is currently authenticated.
+
+The selected profile is stored inside the VM, not in the MCP process. A new
+agent or MCP process and a stopped/restarted VM reuse that selection. Without
+a saved selection, Cubicle uses the single known signed-in profile (or the
+single existing profile). Multiple candidates require an explicit choice;
+Cubicle does not silently create an empty default next to them. A new computer
+with no profiles still starts with default.
+
+An adopted profile keeps its recorded original path. The launcher registers a
+symlink alias under the profile root, resolves it when matching a running
+Chromium, and refuses conflicting aliases rather than replacing any data.
+The browser PID binds accessibility reads to the selected Chromium and its
+window is activated before browser navigation. Another open profile must not
+make a logged-in page appear logged out.
+
+Never clear cookies, delete profiles, merge open cookie databases, or restart
+a shared browser to diagnose a login failure. Distinguish disk/profile loss
+from site-side expiry, revocation, checkpoints, and account blocks. Cubicle
+preserves saved browser state; it cannot extend a session revoked by the site.
+Normal session-only cookies may expire when the browser is closed.
+
+Run the isolated real-MCP lifecycle regression with:
+`CUBICLE_REAL_CUA=1 bun test test/auth-persistence.integration.test.ts`.
+It tests HttpOnly authentication plus localStorage, two simultaneous profiles,
+an adopted path, new MCP processes, browser restart, lifecycle sleep and VM
+stop/start. It creates and erases only its own cubicle-test-* VM and uses no
+real accounts, passwords or saved credentials.
+
 ## Pinned Chromium
 
 Provisioning reads the installed version (the Cua Linux image ships Chromium

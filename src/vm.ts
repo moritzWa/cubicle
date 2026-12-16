@@ -2,6 +2,8 @@
 import type { Transport } from './backend/types'
 
 export class Vm {
+  browserPid?: number
+  browserProfile?: string
   constructor(readonly t: Transport) {}
 
   get id() {

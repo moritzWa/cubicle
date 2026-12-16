@@ -11,7 +11,7 @@ export async function installAccessibility(vm: Vm) {
 }
 
 const call = async <T>(vm: Vm, cmd: 'url' | 'focus' | 'fields' | 'present', fallback: T): Promise<T> => {
-  const out = await vm.x(`python3 ${agentPath(vm)} ${cmd}`, 90_000)
+  const out = await vm.x(`${vm.browserPid ? `CUBICLE_BROWSER_PID=${vm.browserPid} ` : ''}python3 ${agentPath(vm)} ${cmd}`, 90_000)
   try {
     return JSON.parse(out) as T
   } catch {

@@ -20,7 +20,7 @@ import { listValues } from '../src/stash'
 import { makeService } from '../src/setup'
 import { callerFromToken, type Caller } from '../src/identity'
 import { SHARED } from '../src/ledger'
-import { DEFAULT_PROFILE, ensureBrowser, checkProfileName } from '../src/browser'
+import { ensureBrowser, checkProfileName } from '../src/browser'
 import type { Vm } from '../src/vm'
 import type { Computer } from '../src/ledger'
 
@@ -29,9 +29,6 @@ await loadEnv()
 const svc = makeService()
 const text = (s: string) => ({ content: [{ type: 'text' as const, text: s }] })
 const fail = (e: unknown) => ({ content: [{ type: 'text' as const, text: String((e as any)?.message ?? e) }], isError: true })
-
-/** Which profile each computer's browser tools use; changed with computer_browser. */
-const activeProfile = new Map<string, string>()
 
 // E2B sandboxes silently revert to their last pause when they hit their timeout,
 // so idle E2B computers are stopped (paused). Local VMs have no such timeout.
@@ -75,8 +72,8 @@ const MAC_NO_BROWSER =
 const withBrowser = <T>(a: Ids, fn: (vm: Vm, c: Computer) => Promise<T>) =>
   on(a, async (vm, c) => {
     if (c.backend === 'cua-lume') throw new Error(`${c.name} ${MAC_NO_BROWSER}`)
-    const profile = activeProfile.get(c.id) ?? DEFAULT_PROFILE
-    const path = await ensureBrowser(vm, c, profile)
+    const path = await ensureBrowser(vm, c)
+    const profile = vm.browserProfile!
     if (!c.profiles.some((p) => p.name === profile)) svc.noteProfile(caller(a), c.id, profile, { path })
     return fn(vm, c)
   })
@@ -99,7 +96,7 @@ server.registerTool(
   {
     title: 'List my computers',
     description:
-      'Your own computers, plus shared computers (such as the user\'s signed-in browser) that any agent can claim: name, id, state, browser profiles, and for shared ones who holds them. Other agents\' own computers are never shown.',
+      'Your own computers, plus shared computers: name, id, state, saved browser profiles with site/account labels, and who holds shared computers. Before logging in, find and reuse the existing site/account profile with computer_browser; labels are hints, not verified live login status. Other agents\' own computers are never shown.',
     inputSchema: { agent_token: identity.agent_token },
   },
   safe(async (a) => {
@@ -191,7 +188,7 @@ server.registerTool(
   {
     title: 'Browser profile',
     description:
-      'Switch the browser tools to a named persistent Chromium profile on this computer (created on first use), and optionally open a URL in it. Each profile keeps its own logins. Default profile: "default".',
+      'Reuse a named persistent Chromium profile and optionally open a URL. Check computer_list for saved sites/accounts first; select their existing profile, not a new name. The selection survives MCP and VM restarts. A fresh computer uses default; ambiguous saved profiles require an explicit choice.',
     inputSchema: { ...identity, profile: z.string(), url: z.string().optional() },
   },
   safe(async (a) =>
@@ -199,7 +196,6 @@ server.registerTool(
       if (c.backend === 'cua-lume') throw new Error(`${c.name} ${MAC_NO_BROWSER}`)
       checkProfileName(a.profile)
       const path = await ensureBrowser(vm, c, a.profile, a.url)
-      activeProfile.set(c.id, a.profile)
       svc.noteProfile(caller(a), c.id, a.profile, { path })
       return text(`browser tools now use profile ${a.profile} (${path})`)
     }),
@@ -355,8 +351,7 @@ server.registerTool(
     },
   },
   safe(async (a) =>
-    on(a, async (vm, c) => {
-      if (c.backend === 'cua-lume') throw new Error(`${c.name} ${MAC_NO_BROWSER}`)
+    withBrowser(a, async (vm) => {
       if (a.from === 'stash') {
         if (!a.name) return text(JSON.stringify({ status: 'refused', reason: 'stash needs a name' }))
         return text(JSON.stringify(await paste(vm, { from: 'stash', name: a.name })))
