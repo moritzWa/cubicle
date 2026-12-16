@@ -6,7 +6,7 @@
 <title>Cubicle: a computer for your coding agent</title>
 <meta name="description" content="An MCP server that gives each coding agent its own Linux computer. It stays signed in between sessions, other agents cannot see it, and you can take over the desktop when a page needs a human.">
 <meta property="og:title" content="Cubicle: a computer for your coding agent">
-<meta property="og:description" content="Its own computer per agent, still signed in next session. Open source, runs on your Mac.">
+<meta property="og:description" content="Its own computer per agent, signed in from your 1Password, on your home IP. You approve payments. Open source.">
 <meta property="og:image" content="https://moritzwa.github.io/cubicle/poster.png">
 <link rel="icon" href="favicon.svg" type="image/svg+xml">
 <link rel="stylesheet" href="style.css">
@@ -16,7 +16,8 @@
   <a class="mark" href="#">cubicle</a>
   <nav>
     <a href="#how">How it works</a>
-    <a href="#numbers">Numbers</a>
+    <a href="#setup">1Password</a>
+    <a href="#compare">Compared</a>
     <a href="#start">Get started</a>
     <a class="gh" href="https://github.com/moritzWa/cubicle">GitHub</a>
   </nav>
@@ -26,7 +27,7 @@
 <section class="hero">
   <img class="logo" src="logo.svg" alt="cubicle" width="347" height="180">
   <h1>A computer for your coding agent.<br>Already logged in as you.</h1>
-  <p class="lede">Every agent gets its own cubicle: a computer on your Mac whose desk stays as the agent left it, with your logins and its files. An MCP server for Claude Code, Codex, Cursor and OpenCode.</p>
+  <p class="lede">Every Claude Code, Codex, Cursor or OpenCode agent gets its own computer. It signs in from your 1Password without seeing the passwords, browses from your home IP, and stops for you at checkout.</p>
   <div class="ctas">
     <a class="btn primary" href="https://github.com/moritzWa/cubicle">View on GitHub</a>
     <a class="btn" href="#start">Quickstart</a>
@@ -65,7 +66,61 @@
       <p>A computer stops after 1 hour without a tool call and boots on the next one. After 14 days unused it is archived: browser profiles encrypted, VM deleted, restored when you use its name. Profiles also get a nightly encrypted backup.</p>
     </div>
   </div>
-  <p class="note">Secrets stay out of the model too: <code>computer_paste</code> types a 1Password item into the focused field and the model only sees <code>{status: "pasted"}</code>. Everything runs on your Mac. <a href="https://github.com/moritzWa/cubicle/blob/main/docs/e2b.md">E2B cloud sandboxes</a> work as an optional backend.</p>
+  <p class="note">Secrets stay out of the model too: <code>computer_paste</code> types a 1Password item into the focused field and the model only sees <code>{status: "pasted"}</code>. Everything runs on your Mac unless you pick the cloud.</p>
+</section>
+
+<section id="setup">
+  <h2>Recommended setup: 1Password, and you approve payments</h2>
+  <p>This is how we run our own agents.</p>
+  <div class="grid">
+    <div class="tile">
+      <h3>1. An "Agents" vault</h3>
+      <p>Put the logins agents may use in their own vault, with the TOTP secret on each item. A <a href="https://developer.1password.com/docs/service-accounts/">1Password service account</a> reads that vault only, so routine sign-ins need no Touch ID.</p>
+    </div>
+    <div class="tile">
+      <h3>2. The model never sees it</h3>
+      <p>The agent calls <code>computer_paste</code> with <code>field: "password"</code>, then <code>"otp"</code>. Cubicle picks the item matching the page's domain and types it. The model gets back <code>{status: "pasted"}</code>.</p>
+    </div>
+    <div class="tile">
+      <h3>3. You pay</h3>
+      <p>Cards stay out of the agents' vault, and <code>computer_paste</code> never types card numbers. At checkout the agent calls <code>computer_takeover</code>. You check the total, pay, and the agent carries on.</p>
+    </div>
+  </div>
+  <p class="note">Without a service account, <code>op</code> asks for Touch ID instead. A password only goes into a password field, and a page with no matching item is refused, which also stops phishing pages. <a href="https://github.com/moritzWa/cubicle/blob/main/docs/secrets.md">Secrets</a>.</p>
+
+  <h2 class="sub2" id="local">Local or cloud</h2>
+  <div class="grid two">
+    <div class="tile">
+      <h3>On your Mac</h3>
+      <p>The default. Each computer is a QEMU VM whose traffic leaves through your Mac, so sites see your normal home IP instead of a datacenter one. No account, no bill.</p>
+    </div>
+    <div class="tile">
+      <h3>In the cloud</h3>
+      <p><code>CUBICLE_BACKEND=e2b</code> runs the same tools on an <a href="https://github.com/moritzWa/cubicle/blob/main/docs/e2b.md">E2B</a> sandbox, so agents keep working while your Mac is closed. These use E2B's datacenter IP today; routing them through your Mac is coming.</p>
+    </div>
+  </div>
+  <p class="note">A home IP is not a guarantee against bot checks. It means sites see the address you browse from.</p>
+</section>
+
+<section id="compare">
+  <h2>How it compares</h2>
+  <p>Checked against each product's docs on December 15, 2026.</p>
+  <div class="table">
+    <table>
+      <thead><tr><th></th><th>Cubicle</th><th><a href="https://docs.grok.com/grok-bot">Grok Bot</a></th><th><a href="https://spaces.cua.ai">Cua Spaces</a></th><th><a href="https://www.browserbase.com">Browserbase</a></th></tr></thead>
+      <tbody>
+        <tr><td>Who drives it</td><td><b>your coding agent over MCP, any model</b></td><td>Grok Bot's own agent, no model picker</td><td>your agents through Cua's tools, and you</td><td>your code (Playwright, Stagehand)</td></tr>
+        <tr><td>Price</td><td><b>free, Apache-2.0</b></td><td>X Subscription Premium or higher</td><td>free plan, Pro from $15/mo</td><td>free tier, then $20 or $99/mo plus usage</td></tr>
+        <tr><td>Runs on</td><td>a VM on your Mac, or E2B</td><td>xAI's cloud</td><td>your Mac, your machines, your cloud</td><td>Browserbase's cloud, browser only</td></tr>
+        <tr><td>IP that sites see</td><td>your home IP (local); datacenter on E2B for now</td><td>shared datacenter IPs, or routed through your desktop</td><td>the machine it runs on</td><td>datacenter, or residential proxies at $12/GB</td></tr>
+        <tr><td>1Password</td><td><b>your <code>op</code> CLI, any account type; the model sees only "pasted"</b></td><td>personal and Family accounts, you approve each login</td><td>Teleport signed-in apps with Touch ID</td><td>Agentic Autofill</td></tr>
+        <tr><td>Payments</td><td><b>no saved card: the agent hands you the checkout</b></td><td>a saved card pays without asking; don't save it to approve each one</td><td>not covered</td><td>not covered</td></tr>
+        <tr><td>One agent per computer</td><td><b>yes, others get "not found"</b></td><td>one computer shared by all your Bots</td><td>every agent on your account sees every Space</td><td>one browser per session</td></tr>
+        <tr><td>From your phone, Slack, X</td><td>no</td><td><b>yes</b></td><td>no</td><td>no</td></tr>
+      </tbody>
+    </table>
+  </div>
+  <p class="note">Grok Bot is the better pick if you want an assistant you message from your phone, or a cloud computer on your own IP today. Cubicle is for agents you already run in a terminal.</p>
 </section>
 
 <section id="numbers">

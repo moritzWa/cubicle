@@ -4,15 +4,16 @@
 
 **A computer for your coding agent. Already logged in as you.**
 
-An MCP server that gives every agent its own cubicle: a Linux computer on your Mac whose
-desk stays as the agent left it, with your logins and its files.
+An MCP server that gives every Claude Code, Codex, Cursor or OpenCode agent its own
+computer. It signs in from your 1Password without seeing the passwords, browses from your
+home IP, and stops for you at checkout.
 
 [![license](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
 [![evals](https://img.shields.io/badge/evals-38%2F41-brightgreen)](docs/evals.md)
 [![status](https://img.shields.io/badge/status-early-orange)](DESIGN.md)
 [![runtime](https://img.shields.io/badge/runtime-bun-black)](https://bun.sh)
 
-**[Website](https://moritzwa.github.io/cubicle/)** · [Quickstart](#quickstart) · [How it works](#how-it-works) · [vs raw Cua Spaces](#against-raw-cua-spaces)
+**[Website](https://moritzwa.github.io/cubicle/)** · [Quickstart](#quickstart) · [1Password setup](#recommended-setup-1password-and-you-approve-payments) · [Local or cloud](#local-or-cloud) · [Compared](#how-it-compares)
 
 | benchmark | score | what it covers |
 |---|---|---|
@@ -35,6 +36,38 @@ desk stays as the agent left it, with your logins and its files.
 When a page needs a human, `computer_takeover` opens the same desktop in the Cua viewer.
 You clear the CAPTCHA, the agent carries on. Works with any MCP client: Claude Code,
 Codex, Cursor, OpenCode.
+
+## Recommended setup: 1Password, and you approve payments
+
+This is how we run our own agents.
+
+1. **Put the logins agents may use in their own vault**, say "Agents", with the TOTP secret
+   on each item. Give a [1Password service account](https://developer.1password.com/docs/service-accounts/)
+   read access to that vault only, and start the MCP server with its token
+   (`OP_SERVICE_ACCOUNT_TOKEN`). Routine sign-ins then need no Touch ID.
+2. **The agent never sees a secret.** It clicks the field and calls
+   `computer_paste({ from: "1password", field: "password" })`, then `field: "otp"`.
+   Cubicle picks the item whose URL matches the page's domain, types the value, and the
+   model gets back only `{ status: "pasted", label, chars }`. A password only goes into a
+   password field. No item for the domain means refused, which also stops phishing pages.
+3. **Keep your cards out of that vault.** `computer_paste` types usernames, passwords and
+   one-time codes, never card numbers. When the agent reaches a checkout it calls
+   `computer_takeover`. You check the total in the viewer and pay yourself, and the agent
+   carries on from the receipt.
+
+Without a service account, `op` asks for Touch ID through the 1Password app instead; a
+locked vault comes back as `needs_human` rather than hanging. Details: [secrets](docs/secrets.md).
+
+## Local or cloud
+
+- **On your Mac (default).** Each computer is a QEMU VM. Its traffic leaves through your
+  Mac, so sites see your normal home IP instead of a datacenter one. No account, no bill.
+- **In the cloud (optional).** `CUBICLE_BACKEND=e2b` runs the same tools on an
+  [E2B](docs/e2b.md) desktop sandbox, so agents keep working while your Mac is closed.
+  These use E2B's datacenter IP today; routing their traffic through your Mac is coming.
+
+A home IP is not a guarantee against bot checks. It just means sites see the same address
+you browse from.
 
 ## Quickstart
 
@@ -91,6 +124,24 @@ Details: [lifecycle](docs/lifecycle.md), [ownership](docs/ownership.md),
 [browser profiles](docs/browser-profiles.md), [backups](docs/recovery.md),
 [macOS computers](docs/macos.md). [E2B](docs/e2b.md) cloud sandboxes still work as an
 optional backend (`CUBICLE_BACKEND=e2b`).
+
+## How it compares
+
+Checked against each product's docs on 2026-12-15.
+
+| | Cubicle | [Grok Bot](https://docs.grok.com/grok-bot) | [Cua Spaces](https://spaces.cua.ai) | [Browserbase](https://www.browserbase.com) |
+|---|---|---|---|---|
+| who drives it | your coding agent over MCP, any model | Grok Bot's own agent, no model picker | your agents through Cua's tools, and you | your code (Playwright, Stagehand) |
+| price | free, Apache-2.0 | X Subscription Premium or higher | free plan, Pro from $15/mo | free tier, then $20 or $99/mo plus usage |
+| runs on | a VM on your Mac, or E2B | xAI's cloud | your Mac, your machines, your cloud | Browserbase's cloud, browser only |
+| IP that sites see | your home IP (local); datacenter on E2B for now | shared datacenter IPs, or routed through your desktop | the machine it runs on | datacenter, or residential proxies at $12/GB |
+| 1Password | your `op` CLI, any account type, model sees only `pasted` | personal and Family accounts, you approve each login | Teleport signed-in apps with Touch ID | Agentic Autofill |
+| payments | no saved card: the agent hands you the checkout | a saved card pays without asking; don't save it to approve each one | not covered | not covered |
+| one agent per computer | yes, others get "not found" | one computer shared by all your Bots | every agent on your account sees every Space | one browser per session |
+| reach it from your phone, Slack, X | no | yes | no | no |
+
+Grok Bot is the better pick if you want an assistant you message from your phone, or a
+cloud computer on your own IP today. Cubicle is for agents you already run in a terminal.
 
 ## Against raw Cua Spaces
 

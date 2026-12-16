@@ -26,6 +26,8 @@ h2{font-size:30px;letter-spacing:-.01em;margin:0 0 18px}
 h2.sub2{margin-top:48px}
 section>p{max-width:760px;color:#333a42}
 .grid{display:grid;grid-template-columns:repeat(3,1fr);gap:16px}
+.grid.two{grid-template-columns:repeat(2,1fr)}
+th a{color:inherit}
 .tile{background:var(--card);border:1px solid var(--line);border-radius:16px;padding:22px 22px 18px}
 .tile h3{margin:0 0 8px;font-size:18px}
 .tile p{margin:0;color:var(--muted);font-size:15.5px}
