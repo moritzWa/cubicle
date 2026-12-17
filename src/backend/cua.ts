@@ -16,6 +16,7 @@ import { existsSync, readFileSync } from 'node:fs'
 import type { Backend, BackendStatus, BackupResult, Created, Inspected, Transport, VmOpts } from './types'
 import { provisionCua, installAgents } from './provision-cua'
 import { backupQemuDisk, restoreQemuDisk } from '../backup'
+import { admitArgv, gbOf, lowerPriority, vmPids, type Admit } from '../bouncer'
 
 const CUA = () => process.env.CUBICLE_CUA_BIN ?? 'cua'
 export const cuaPrefix = () => process.env.CUBICLE_CUA_PREFIX ?? 'cubicle-'
@@ -25,8 +26,12 @@ export const spacesdDir = () => process.env.CUBICLE_SPACESD_DIR ?? `${process.en
 
 export type Run = { code: number; stdout: Uint8Array; stderr: string }
 
-export async function run(args: string[], opts: { stdin?: Uint8Array | string; timeoutMs?: number } = {}): Promise<Run> {
-  const p = Bun.spawn([CUA(), ...args], {
+export async function run(
+  args: string[],
+  opts: { stdin?: Uint8Array | string; timeoutMs?: number; admit?: Admit } = {},
+): Promise<Run> {
+  const argv = [CUA(), ...args]
+  const p = Bun.spawn(opts.admit ? admitArgv(argv, opts.admit) : argv, {
     stdin: opts.stdin === undefined ? 'ignore' : new Blob([opts.stdin as any]),
     stdout: 'pipe',
     stderr: 'pipe',
@@ -44,8 +49,8 @@ export async function run(args: string[], opts: { stdin?: Uint8Array | string; t
 
 export const text = (r: Run) => new TextDecoder().decode(r.stdout)
 
-export async function cuaJson(args: string[], timeoutMs = 60_000) {
-  const r = await run(['--json', ...args], { timeoutMs })
+export async function cuaJson(args: string[], timeoutMs = 60_000, admit?: Admit) {
+  const r = await run(['--json', ...args], { timeoutMs, admit })
   if (r.code !== 0) throw new CuaError(r.code, (r.stderr || text(r)).trim())
   return JSON.parse(text(r))
 }
@@ -140,13 +145,27 @@ export class CuaBackend implements Backend {
   /** How long a booted guest gets to answer before start() gives up. */
   protected bootTimeoutMs = 180_000
 
+  /** What the bouncer reserves for a boot: the VM's RAM, a couple of cores, a couple of minutes. */
+  protected bootAdmit(handle: string, secs = 120): Admit {
+    return { label: `cubicle boot ${bare(handle)}`, ramGb: gbOf(MEMORY()) ?? 3, cores: 2, secs }
+  }
+
+  /** Once a VM is up, its host processes yield the CPU to the desktop. */
+  protected afterBoot(handle: string) {
+    try {
+      lowerPriority(vmPids(this.vmDir(handle)))
+    } catch {}
+  }
+
   async create(name: string): Promise<Created> {
     assertOurs(name)
     if (sandboxRecord(name)) throw new Error(`a Cua sandbox named ${name} already exists`)
     await cuaJson(
       ['sandbox', 'create', IMAGE(), '--kind', 'vm', '--runtime', 'qemu', '--name', name, '--memory', MEMORY(), '--wait', 'desktop'],
       15 * 60_000,
+      this.bootAdmit(name, 300),
     )
+    this.afterBoot(name)
     const t = new CuaTransport(name)
     await provisionCua(t)
     const fix = await this.applyViewerFix(t).catch((e) => ({ action: 'viewer_fix_failed', detail: String(e?.message ?? e).slice(0, 300) }))
@@ -196,7 +215,8 @@ export class CuaBackend implements Backend {
   }
 
   async start(handle: string) {
-    await cuaJson(['spaces', 'start', ref(handle)], 5 * 60_000)
+    await cuaJson(['spaces', 'start', ref(handle)], 5 * 60_000, this.bootAdmit(handle))
+    this.afterBoot(handle)
     const t = new CuaTransport(handle)
     const deadline = Date.now() + this.bootTimeoutMs
     let rejectedSince = 0

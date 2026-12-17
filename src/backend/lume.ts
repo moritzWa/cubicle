@@ -13,7 +13,7 @@
  * computer_paste) are Linux-only; on a Mac use computer_shell (open -a ...),
  * computer_screenshot, computer_click, computer_type and computer_key.
  */
-import { existsSync, mkdirSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import type { BackendStatus, BackupResult, Created, Inspected, Transport, VmOpts } from './types'
 import { CuaBackend, CuaTransport, bare, cuaJson, cuaUid, run, sandboxRecord } from './cua'
@@ -90,6 +90,15 @@ export class LumeBackend extends CuaBackend {
   override readonly kind = 'cua-lume'
   // A macOS guest takes longer to boot than a Linux one.
   protected override bootTimeoutMs = 360_000
+
+  protected override bootAdmit(handle: string, secs = 240) {
+    let ramGb = 8
+    try {
+      const bytes = JSON.parse(readFileSync(join(lumeHome(), bare(handle), 'config.json'), 'utf8')).memorySize
+      if (Number(bytes) > 0) ramGb = Number(bytes) / 2 ** 30
+    } catch {}
+    return { label: `cubicle boot ${bare(handle)}`, ramGb, cores: 3, secs }
+  }
 
   /** Whether a Cua sandbox is a Lume VM, so `cubicle adopt` picks this backend for it. */
   owns(handle: string) {

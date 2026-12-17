@@ -130,7 +130,7 @@ describe('key chords', () => {
 describe('LumeBackend against a fake cua', () => {
   let root: string
   const saved: Record<string, string | undefined> = {}
-  const ENV = ['CUBICLE_CUA_BIN', 'CUBICLE_CUA_STATE_DIR', 'CUBICLE_LUME_HOME', 'CUBICLE_MIN_FREE_GB']
+  const ENV = ['CUBICLE_CUA_BIN', 'CUBICLE_CUA_STATE_DIR', 'CUBICLE_LUME_HOME', 'CUBICLE_MIN_FREE_GB', 'CUBICLE_BOUNCER']
   let log: string
 
   beforeAll(() => {
@@ -172,6 +172,7 @@ describe('LumeBackend against a fake cua', () => {
     process.env.CUBICLE_CUA_STATE_DIR = state
     process.env.CUBICLE_LUME_HOME = lume
     process.env.CUBICLE_MIN_FREE_GB = '0'
+    process.env.CUBICLE_BOUNCER = 'off'
   })
 
   afterAll(() => {
