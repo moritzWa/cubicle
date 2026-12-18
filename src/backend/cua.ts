@@ -151,7 +151,7 @@ export class CuaBackend implements Backend {
   }
 
   /** Once a VM is up, its host processes yield the CPU to the desktop. */
-  protected afterBoot(handle: string) {
+  yieldCpu(handle: string) {
     try {
       lowerPriority(vmPids(this.vmDir(handle)))
     } catch {}
@@ -165,7 +165,7 @@ export class CuaBackend implements Backend {
       15 * 60_000,
       this.bootAdmit(name, 300),
     )
-    this.afterBoot(name)
+    this.yieldCpu(name)
     const t = new CuaTransport(name)
     await provisionCua(t)
     const fix = await this.applyViewerFix(t).catch((e) => ({ action: 'viewer_fix_failed', detail: String(e?.message ?? e).slice(0, 300) }))
@@ -216,7 +216,7 @@ export class CuaBackend implements Backend {
 
   async start(handle: string) {
     await cuaJson(['spaces', 'start', ref(handle)], 5 * 60_000, this.bootAdmit(handle))
-    this.afterBoot(handle)
+    this.yieldCpu(handle)
     const t = new CuaTransport(handle)
     const deadline = Date.now() + this.bootTimeoutMs
     let rejectedSince = 0

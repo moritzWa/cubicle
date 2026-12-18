@@ -172,6 +172,8 @@ export class Lifecycle {
     for (const c of this.ledger.computers()) {
       if (this.opts.only && !this.opts.only.test(c.name)) continue
       try {
+        // Covers VMs booted outside Cubicle or before it did this itself.
+        if (c.state === 'running' && c.cua_id && !this.opts.dryRun) this.svc.backendOf(c).yieldCpu?.(c.cua_id)
         if (c.state === 'running') await this.maybeSleep(c, note, out)
         else if (c.state === 'stopped') await this.maybeArchive(c, note, out)
       } catch (e: any) {

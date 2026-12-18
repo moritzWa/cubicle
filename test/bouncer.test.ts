@@ -9,6 +9,10 @@ import { join } from 'node:path'
 import { LumeBackend } from '../src/backend/lume'
 import { CuaBackend } from '../src/backend/cua'
 import { admitArgv, gbOf } from '../src/bouncer'
+import { FakeBackend } from '../src/backend/fake'
+import { Lifecycle } from '../src/lifecycle'
+import { ADMIN } from '../src/identity'
+import { setup } from './helpers'
 
 describe('gbOf', () => {
   test('reads Cua-style sizes', () => {
@@ -16,6 +20,24 @@ describe('gbOf', () => {
     expect(gbOf('512mb')).toBe(0.5)
     expect(gbOf('2048')).toBe(2)
     expect(gbOf('lots')).toBeNull()
+  })
+})
+
+describe('the sweep lowers the priority of running VMs', () => {
+  test('a VM booted outside Cubicle still gets it, and a stopped one is left alone', async () => {
+    const yielded: string[] = []
+    class Fake extends FakeBackend {
+      yieldCpu(handle: string) {
+        yielded.push(handle)
+      }
+    }
+    const env = setup(undefined, {}, new Fake())
+    const run = await env.svc.create(env.agent('a'), 'up')
+    const off = await env.svc.create(env.agent('b'), 'down')
+    await env.svc.stop(ADMIN, off.id, {})
+    const signals = { wakes: () => [], paused: () => false }
+    await new Lifecycle(env.svc, { signals, nightlyWindow: [0, 0] } as any).sweep()
+    expect(yielded).toEqual([run.cua_id!])
   })
 })
 
