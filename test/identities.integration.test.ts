@@ -1,9 +1,17 @@
 /**
  * Real QEMU VMs, real Chromium: identity checkout, checkpoint, finish and crash recovery.
- * Slow and heavy, so only with CUBICLE_REAL_CUA=1:
+ * Slow and heavy. Two backends, same experiments:
  *
- *   CUBICLE_REAL_CUA=1 bun test test/identities.integration.test.ts --timeout 7200000
+ *   CUBICLE_REAL_CUA=1 bun test test/identities.integration.test.ts --timeout 7200000          (cua-qemu backend)
+ *   CUBICLE_REAL_QEMU_IDENTITIES=1 bun test test/identities.integration.test.ts --timeout 7200000  (qemu backend, no Cua)
  *
+ * The qemu run must be started with Cua out of the path, exactly like test/qemu.integration.test.ts:
+ *
+ *   python3 ~/.claude/scripts/heavy-job.py --wait -- env -i HOME=<empty tmp dir> PATH=/opt/homebrew/bin:/usr/bin:/bin \
+ *     CUBICLE_REAL_QEMU_IDENTITIES=1 CUBICLE_CUA_BIN=/nonexistent/cua CUBICLE_QEMU_IMAGES=~/.cubicle/images \
+ *     CUBICLE_BOUNCER_BIN=... bun test test/identities.integration.test.ts --timeout 7200000
+ *
+ * It asserts that environment and fails if any new Cua process that descends from the test appears.
  * Creates and deletes only VMs named cubicle-test-idn<run>-*. Synthetic cookies and a local fixture only:
  * no real site, no real account, no real browser profile. Results are logged as "RESULT ..." lines.
  */
@@ -14,7 +22,9 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync 
 import { tmpdir } from 'node:os'
 import { Database } from 'bun:sqlite'
 
-const REAL = process.env.CUBICLE_REAL_CUA === '1'
+const QEMU = process.env.CUBICLE_REAL_QEMU_IDENTITIES === '1'
+const REAL = process.env.CUBICLE_REAL_CUA === '1' || QEMU
+const BACKEND = QEMU ? 'qemu' : 'cua-qemu'
 const run = randomBytes(2).toString('hex')
 const prefix = `cubicle-test-idn${run}-`
 const home = REAL ? mkdtempSync(join(tmpdir(), 'cubicle-idn-real-')) : tmpdir()
@@ -29,21 +39,55 @@ if (REAL) {
     CUBICLE_ARCHIVE_RECIPIENT_FILE: join(home, 'recipient.txt'),
     CUBICLE_ARCHIVE_IDENTITY: keyFile,
     CUBICLE_HOLDS_FILE: holdsFile,
-    CUBICLE_BACKEND: 'cua-qemu',
+    CUBICLE_BACKEND: BACKEND,
+    CUBICLE_TEST_BACKEND: BACKEND,
   })
+  if (QEMU) {
+    process.env.CUBICLE_QEMU_PREFIX = 'cubicle-test-'
+    // proof that Cua is not in the path (the same environment test/qemu.integration.test.ts demands)
+    if (process.env.CUBICLE_CUA_BIN !== '/nonexistent/cua') throw new Error('qemu run needs CUBICLE_CUA_BIN=/nonexistent/cua')
+    if (!process.env.CUBICLE_QEMU_IMAGES) throw new Error('qemu run needs CUBICLE_QEMU_IMAGES (HOME is empty on purpose)')
+    if (existsSync(join(process.env.HOME ?? '/', '.cua')) || Bun.which('cua') || process.env.HOME === '/Users/m') throw new Error('qemu run needs an empty HOME and no cua on PATH')
+  }
 }
 
 const { Ledger } = await import('../src/ledger')
 const { Cubicle, holdCheckFor } = await import('../src/service')
 const { CuaBackend } = await import('../src/backend/cua')
+const { QemuBackend, vmsRoot } = await import('../src/backend/qemu')
 const { issueToken, callerFromToken } = await import('../src/identity')
+const makeBackend = () => (QEMU ? new QemuBackend() : new CuaBackend())
+
+const CUA_PROC = /(^|\/)cua( |$)|cua-spacesd|cua-netgw|Cua Spaces|\/\.cua\//i
+const psRows = () =>
+  Bun.spawnSync(['ps', '-axo', 'pid=,ppid=,command='], { stdout: 'pipe' }).stdout.toString().split('\n').map((l) => l.trim()).filter(Boolean)
+    .map((l) => { const m = /^(\d+)\s+(\d+)\s+(.*)$/.exec(l)!; return { pid: m[1]!, ppid: m[2]!, cmd: m[3]! } })
+const cuaBaseline = new Set(psRows().filter((r) => CUA_PROC.test(r.cmd)).map((r) => r.pid))
+const cuaSeen = new Map<string, string>()
+let cuaPoller: ReturnType<typeof setInterval> | null = null
+if (QEMU) {
+  cuaPoller = setInterval(() => {
+    const rows = psRows()
+    const parent = new Map(rows.map((r) => [r.pid, r.ppid]))
+    const ours = (pid: string) => {
+      for (let p = pid, i = 0; p && p !== '0' && p !== '1' && i < 30; p = parent.get(p) ?? '', i++) if (p === String(process.pid)) return true
+      return false
+    }
+    for (const r of rows) if (CUA_PROC.test(r.cmd) && !cuaBaseline.has(r.pid) && ours(r.pid)) cuaSeen.set(r.pid, r.cmd.slice(0, 200))
+  }, 400)
+}
 
 const cua = (args: string[]) => {
   const r = Bun.spawnSync(['cua', ...args], { stdout: 'pipe', stderr: 'pipe' })
   return { ok: r.success, out: r.stdout.toString() + r.stderr.toString() }
 }
 const ourSandboxes = () =>
-  (JSON.parse(cua(['--json', 'sandbox', 'ls', '--local']).out || '[]') as any[]).map((s) => String(s.name ?? s.id).replace(/^local:/, '')).filter((n) => n.startsWith(prefix))
+  QEMU
+    ? [
+        ...(existsSync(vmsRoot()) ? readdirSync(vmsRoot()) : []),
+        ...psRows().map((r) => / -name (cubicle-test-idn\S+)/.exec(r.cmd)?.[1] ?? '').filter(Boolean),
+      ].filter((n) => n.startsWith(prefix))
+    : (JSON.parse(cua(['--json', 'sandbox', 'ls', '--local']).out || '[]') as any[]).map((s) => String(s.name ?? s.id).replace(/^local:/, '')).filter((n) => n.startsWith(prefix))
 const gone = async (handle: string) => {
   for (let i = 0; i < 30; i++) {
     if (!ourSandboxes().includes(handle.replace(/^local:/, ''))) return true
@@ -68,17 +112,22 @@ function listAsMigratable(c: { cua_id: string | null; cua_uid: string | null }) 
   writeFileSync(holdsFile, JSON.stringify({ version: 1, generated_at: new Date().toISOString(), generated_at_ms: Date.now(), holds: h }))
 }
 const mkSvc = () =>
-  new Cubicle(ledger, { 'cua-qemu': new CuaBackend() }, {
-    defaultBackend: 'cua-qemu',
+  new Cubicle(ledger, { [BACKEND]: makeBackend() }, {
+    defaultBackend: BACKEND,
     prefix,
     lockOpts: { ttlMs: 8000 },
     holdCheck: holdCheckFor(holdsFile),
   })
 const svc = REAL ? mkSvc() : (undefined as any)
 
-afterAll(() => {
+afterAll(async () => {
   if (!REAL) return
-  for (const name of ourSandboxes()) cua(['sandbox', 'rm', `local:${name}`, '--force'])
+  if (cuaPoller) clearInterval(cuaPoller)
+  if (QEMU) {
+    const b = new QemuBackend()
+    for (const name of new Set(ourSandboxes())) await b.destroy(name).catch(() => {})
+    if (cuaSeen.size) console.log('CUA PROCESSES SEEN', [...cuaSeen.values()])
+  } else for (const name of ourSandboxes()) cua(['sandbox', 'rm', `local:${name}`, '--force'])
   rmSync(home, { recursive: true, force: true })
 })
 // (the REAL guard above keeps a normal `bun test` from creating or deleting anything here)
@@ -273,8 +322,8 @@ describe.skipIf(!REAL)('real VMs: identity checkout, finish, concurrent copies, 
     listAsMigratable(c)
     const bv = ledger.computer(b.id)!.base_version
     expect(ledger.computer(c.id)!.base_version).toBe(bv)
-    expect((await new CuaBackend().status(b.cua_id!)).status).toBe('running')
-    expect((await new CuaBackend().status(c.cua_id!)).status).toBe('running')
+    expect((await makeBackend().status(b.cua_id!)).status).toBe('running')
+    expect((await makeBackend().status(c.cua_id!)).status).toBe('running')
     result(`(b) B and C are two different VMs (${b.cua_id}, ${c.cua_id}), both running, both started from generation ${bv}`)
     const files = await Promise.all([b, c].map((x) => shIn(x, 'ls ~/.cubicle/profiles/main/Local\\ State && ls -d ~/.cubicle/profiles/main/Default/IndexedDB ~/.cubicle/profiles/main/Default/Service\\ Worker')))
     result(`(b) both VMs hold their own private copy of the profile: ${files.every((f: string) => f.includes('Local State'))}`)
@@ -370,4 +419,9 @@ describe.skipIf(!REAL)('real VMs: identity checkout, finish, concurrent copies, 
       expect((await mkSvc().reconcile()).length).toBe(0)
     }, 40 * 60_000)
   }
+  test('Cua stayed out of the path: no Cua process descended from this run (qemu backend only)', () => {
+    if (!QEMU) return
+    expect([...cuaSeen.values()]).toEqual([])
+    result('no Cua process appeared under this test run; HOME was an empty directory, CUBICLE_CUA_BIN=/nonexistent/cua, no cua on PATH')
+  })
 })

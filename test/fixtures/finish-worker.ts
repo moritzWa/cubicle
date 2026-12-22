@@ -5,13 +5,15 @@
 import { Ledger } from '../../src/ledger'
 import { Cubicle, holdCheckFor } from '../../src/service'
 import { CuaBackend } from '../../src/backend/cua'
+import { QemuBackend } from '../../src/backend/qemu'
 import { ADMIN } from '../../src/identity'
 
 const [computer, killAt] = process.argv.slice(2)
 if (!computer) throw new Error('usage: finish-worker <computer id> [kill point]')
 const ledger = new Ledger()
-const svc = new Cubicle(ledger, { 'cua-qemu': new CuaBackend() }, {
-  defaultBackend: 'cua-qemu',
+const backend = process.env.CUBICLE_TEST_BACKEND === 'qemu' ? 'qemu' : 'cua-qemu'
+const svc = new Cubicle(ledger, { [backend]: backend === 'qemu' ? new QemuBackend() : new CuaBackend() }, {
+  defaultBackend: backend,
   prefix: process.env.CUBICLE_CUA_PREFIX,
   lockOpts: { ttlMs: Number(process.env.CUBICLE_TEST_LEASE_MS ?? 8000) },
   holdCheck: holdCheckFor(process.env.CUBICLE_HOLDS_FILE),
