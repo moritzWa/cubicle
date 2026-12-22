@@ -20,10 +20,10 @@ export async function probeBrowserCompatibility(source: BaseImage, candidate: Ba
     await checked(t, `setsid python3 /tmp/cubicle-compat.py ${id} >/tmp/cubicle-compat.log 2>&1 </dev/null &\nfor i in $(seq 1 30); do curl --noproxy '*' -fsS http://127.0.0.1:8765/health >/dev/null && break; sleep 1; done\ncurl --noproxy '*' -fsS http://127.0.0.1:8765/health >/dev/null`)
   }
   async function exercise(t: Transport, phase: string, seed: boolean) {
-    await checked(t, `rm -f /tmp/cubicle-compat-result\ncubicle-browser start compatibility http://127.0.0.1:8765/${seed ? 'seed' : 'check'}?phase=${phase}`)
+    await checked(t, `rm -f /tmp/cubicle-compat-result-${phase}\ncubicle-browser start compatibility http://127.0.0.1:8765/${seed ? 'seed' : 'check'}?phase=${phase}`)
     let result = ''
     for (let i = 0; i < 60; i++) {
-      result = await t.sh('cat /tmp/cubicle-compat-result 2>/dev/null')
+      result = await t.sh(`cat /tmp/cubicle-compat-result-${phase} 2>/dev/null`)
       if (result.startsWith(`${phase}:`)) break
       await Bun.sleep(500)
     }
@@ -55,7 +55,7 @@ export async function probeBrowserCompatibility(source: BaseImage, candidate: Ba
     at = await backend.connect(a)
     await server(at)
     await exercise(at, 'rollback-original', false)
-    return { fixture: 'httpOnly+localStorage+indexedDB+serviceWorker+cacheStorage-v1', source_chromium: source.manifest.chromium, candidate_chromium: chromium, rollback: 'untouched-source-snapshot', network: 'restricted' }
+    return { fixture: 'persistentAndSessionHttpOnly+localStorage+indexedDB+serviceWorker+cacheStorage-v2', source_chromium: source.manifest.chromium, candidate_chromium: chromium, rollback: 'untouched-source-snapshot', network: 'restricted' }
   } finally {
     const cleanup = await Promise.allSettled([backend.destroy(b), backend.destroy(a)])
     const failed = cleanup.filter(r => r.status === 'rejected')

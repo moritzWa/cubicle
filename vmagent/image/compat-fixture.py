@@ -12,7 +12,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
         phase = parse_qs(u.query).get("phase", [""])[0]
         if u.path == "/result":
             value = parse_qs(u.query).get("value", ["FAIL"])[0]
-            with open("/tmp/cubicle-compat-result", "w") as f: f.write(phase + ":" + value)
+            if phase not in ("source", "candidate", "rollback-original"):
+                self.send_error(400); return
+            with open("/tmp/cubicle-compat-result-" + phase, "w") as f: f.write(phase + ":" + value)
             self.send_response(200); self.end_headers(); return
         if u.path == "/health":
             self.send_response(200); self.end_headers(); self.wfile.write(b"up"); return
@@ -21,9 +23,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.send_response(200); self.send_header("Content-Type", "application/javascript")
             self.end_headers(); self.wfile.write(body); return
         seed = u.path == "/seed"
-        cookie = "synthetic=" + token in self.headers.get("Cookie", "")
+        cookies = self.headers.get("Cookie", "")
+        cookie = "synthetic=" + token in cookies and "synthetic_session=" + token in cookies
         self.send_response(200)
-        if seed: self.send_header("Set-Cookie", "synthetic=" + token + "; HttpOnly; SameSite=Strict; Max-Age=3600; Path=/")
+        if seed:
+            self.send_header("Set-Cookie", "synthetic=" + token + "; HttpOnly; SameSite=Strict; Max-Age=3600; Path=/")
+            self.send_header("Set-Cookie", "synthetic_session=" + token + "; HttpOnly; SameSite=Strict; Path=/")
         self.send_header("Content-Type", "text/html"); self.end_headers()
         script = r"""
 (async()=>{
@@ -42,7 +47,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
  }
  const cached=await cache.match('/cached');
  const worker=await navigator.serviceWorker.getRegistration('/');
- const pass=COOKIE && !document.cookie.includes('synthetic=') &&
+ const pass=COOKIE && !document.cookie.includes('synthetic=') && !document.cookie.includes('synthetic_session=') &&
    localStorage.getItem('token')===token && await read()===token &&
    cached && await cached.text()===token && worker && worker.active;
  await fetch('/result?phase=PHASE&value='+(pass?'PASS':'FAIL'));

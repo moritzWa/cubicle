@@ -329,8 +329,8 @@ does not independently reproduce the OS build or audit every package's source.
 
 A random synthetic identity is created in a disposable source VM, closed and
 copied as a complete user-data directory to a private candidate VM. A
-loopback-only fixture checks an actual server-authenticated persistent HttpOnly
-cookie, localStorage, IndexedDB, active service-worker registration and
+loopback-only fixture checks server-authenticated persistent and session-only HttpOnly
+cookies, localStorage, IndexedDB, active service-worker registration and
 CacheStorage content. The original source VM is then rebooted and its untouched
 profile checked for rollback. No real profiles, accounts or identity-store
 generations are opened. Both VMs retain restricted networking. The report is
@@ -358,6 +358,9 @@ profile-only backups too; reconcile them explicitly rather than assuming they
 hold no references. Only immutable, validated-format, managed flat base images
 with no references are deleted. A replaced rollback image still needed by a VM
 or backup remains retained. GC is not a legacy-VM or backup deletion command.
+Open file holders are retained too, including unregistered runtimes; missing or
+ambiguous `lsof` results block GC. External clients must still stay quiescent
+because they do not participate in the lock.
 
 Create, restore, backup, destroy, image builds, validation, promotion, rollback
 and GC share `images/.lifecycle-lock`. Contending clients wait a bounded period

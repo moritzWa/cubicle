@@ -43,7 +43,7 @@ async function image(size = '64M') {
 function setCurrent(b: any) { writeFileSync(join(home, 'images/current.json'), JSON.stringify({ file:b.file, sha256:b.sha256 })) }
 function proof(b: any, source: any) {
   const hash = (p: string) => new Bun.CryptoHasher('sha256').update(readFileSync(`${p}.json`)).digest('hex')
-  writeFileSync(`${b.path}.validation.json`, JSON.stringify({ version:1, passed:true, candidate:{file:b.file,sha256:b.sha256}, source:{file:source.file,sha256:source.sha256}, manifest_sha256:hash(b.path), source_manifest_sha256:hash(source.path), network:'restricted', fixture:'httpOnly+localStorage+indexedDB+serviceWorker+cacheStorage-v1', rollback:'untouched-source-snapshot' }))
+  writeFileSync(`${b.path}.validation.json`, JSON.stringify({ version:1, passed:true, candidate:{file:b.file,sha256:b.sha256}, source:{file:source.file,sha256:source.sha256}, manifest_sha256:hash(b.path), source_manifest_sha256:hash(source.path), network:'restricted', fixture:'persistentAndSessionHttpOnly+localStorage+indexedDB+serviceWorker+cacheStorage-v2', rollback:'untouched-source-snapshot' }))
 }
 test('promotion requires current-specific proof; rollback retains both images atomically', async () => {
   const a = await image(), b = await image('65M')
@@ -126,6 +126,18 @@ test('builder refuses implicit promotion before downloading or booting', async (
   await expect(buildImage({setCurrent:true})).rejects.toThrow(/candidate/)
   expect(existsSync(join(home,'images/current.json'))).toBe(false)
   expect(existsSync(join(home,'vms'))).toBe(false)
+})
+test('an unregistered open image is retained until its holder exits', async () => {
+  const a = await image()
+  const p = Bun.spawn([process.execPath,'-e',`import { openSync, closeSync } from 'node:fs'; const fd=openSync(${JSON.stringify(a.path)},'r'); console.log('ready'); await new Response(Bun.stdin.stream()).text(); closeSync(fd);`], {stdin:'pipe',stdout:'pipe',stderr:'pipe'})
+  try {
+    const ready = await p.stdout.getReader().read()
+    expect(new TextDecoder().decode(ready.value)).toContain('ready')
+    const held = await gcImages(true)
+    expect(held.remove).toEqual([])
+    expect(held.retain[0]?.references).toContain(`open-file:${p.pid}`)
+  } finally { p.stdin.end(); await p.exited }
+  expect((await gcImages(true)).remove[0]?.file).toBe(a.file)
 })
 test('partial runtime, malformed backup, missing chain and invalid state block ALL deletion', async () => {
   const a = await image()

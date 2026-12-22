@@ -31,6 +31,14 @@ const manifestHash = (file: string) => new Bun.CryptoHasher('sha256').update(rea
 const ref = (b: BaseImage): ImagePointer => ({ file: basename(b.path), sha256: b.sha256 })
 const same = (a: ImagePointer | null, b: ImagePointer | null) => JSON.stringify(a) === JSON.stringify(b)
 const current = (): ImagePointer | null => existsSync(join(imageRoot(), 'current.json')) ? pointer(readImageState()) : null
+function openReferences(path: string): string[] {
+  const p = Bun.spawnSync(['lsof', '-t', path], { stdout: 'pipe', stderr: 'pipe' })
+  const out = p.stdout.toString().trim(), err = p.stderr.toString().trim()
+  // lsof exits 1 for no matches. Missing tooling, warnings or malformed output are not proof of no users.
+  if (err || ![0, 1].includes(p.exitCode) || (out && !/^\d+(\s+\d+)*$/.test(out)) || (p.exitCode === 0 && !out))
+    throw new Error(`cannot resolve open image references for ${path}: ${err || p.exitCode}`)
+  return out ? [...new Set(out.split(/\s+/))].map(pid => `open-file:${pid}`) : []
+}
 
 /** Full hash every time, never trust the boot-time size/mtime cache. Flat qcow2 only. */
 export async function inspectCandidate(file: string): Promise<BaseImage> {
@@ -90,7 +98,7 @@ export async function promoteCandidate(file: string) {
     const report = JSON.parse(readFileSync(`${candidate.path}.validation.json`, 'utf8'))
     if (report.version !== 1 || report.passed !== true || !same(report.candidate, ref(candidate)) || !same(report.source, before) ||
         report.manifest_sha256 !== manifestHash(candidate.path) || report.network !== 'restricted' ||
-        report.fixture !== 'httpOnly+localStorage+indexedDB+serviceWorker+cacheStorage-v1' || report.rollback !== 'untouched-source-snapshot')
+        report.fixture !== 'persistentAndSessionHttpOnly+localStorage+indexedDB+serviceWorker+cacheStorage-v2' || report.rollback !== 'untouched-source-snapshot')
       throw new Error('missing, stale or incompatible candidate validation; validate against current first')
     if (before) {
       const source = await inspectCandidate(before.file)
@@ -126,7 +134,7 @@ export async function gcImages(apply = false) {
     const retain: { file: string; references: string[] }[] = []
     for (const file of readdirSync(imageRoot()).filter(f => /^cubicle-linux-.*\.qcow2$/.test(f))) {
       const path = join(resolve(imageRoot()), file)
-      const used = refs.get(realpathSync(path))
+      const used = [...(refs.get(realpathSync(path)) ?? []), ...openReferences(path)]
       if (used?.length) retain.push({ file, references: used })
       else {
         const b = await inspectCandidate(file)
@@ -137,6 +145,11 @@ export async function gcImages(apply = false) {
     // reference changes take this same lock. Direct external qemu-img edits are unsupported.
     strictImageReferences()
     if (apply) {
+      // Also protect files held by an unregistered/older runtime. The filesystem
+      // inventory is authoritative only for clients obeying the shared lock.
+      for (const { file } of remove) {
+        if (openReferences(join(imageRoot(), file)).length) throw new Error(`image became open during GC: ${file}`)
+      }
       for (const { file } of remove) {
         for (const suffix of ['', '.json', '.verified', '.validation.json']) rmSync(join(imageRoot(), file + suffix), { force: true })
       }
