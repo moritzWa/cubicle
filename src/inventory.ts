@@ -713,11 +713,14 @@ export function writeHoldFile(inv: Inventory, file = holdsPath()) {
 
 export const gb = (n: number | null) => (n == null ? '?' : n >= 1e9 ? `${(n / 1e9).toFixed(1)} GB` : `${(n / 1e6).toFixed(0)} MB`)
 
+const unresolvedExtra = (inv: Inventory) =>
+  `incl. ${inv.ledger_only.filter((l) => l.verdict === 'unresolved').length} ledger rows without a VM and ${inv.orphan_dirs.length} VM directories Cua does not list`
+
 export function formatText(inv: Inventory): string {
   const s = inv.summary
   const lines = [
     `Cubicle migration inventory ${inv.generated_at}`,
-    `${s.total_vms} Cua sandboxes: ${s.protected} protected, ${s.busy} busy, ${s.migratable} migratable, ${s.unresolved} unresolved; ${s.gone} ledger rows already gone`,
+    `${s.total_vms} Cua sandboxes: ${s.protected} protected, ${s.busy} busy, ${s.migratable} migratable, ${s.unresolved} unresolved (${unresolvedExtra(inv)}); ${s.gone} ledger rows already gone`,
     `disk: ${gb(inv.totals.allocated_bytes)} allocated (${gb(inv.totals.logical_bytes)} logical); ${gb(inv.totals.migratable_allocated_bytes)} in migratable VMs; ${inv.shared_base_images.count} shared base images ${gb(inv.shared_base_images.allocated_bytes)}`,
     `sources: ${Object.entries(inv.sources).map(([k, v]) => `${k} ${v}`).join('; ')}`,
     '',
@@ -754,7 +757,7 @@ export function formatMarkdown(inv: Inventory): string {
     '',
     `Generated ${inv.generated_at}. Read-only: nothing was started, stopped, renamed or deleted.`,
     '',
-    `**${s.total_vms} Cua sandboxes:** ${s.protected} protected, ${s.busy} busy, ${s.migratable} migratable, ${s.unresolved} unresolved. ${s.gone} ledger rows are already erased or archived (nothing on disk).`,
+    `**${s.total_vms} Cua sandboxes:** ${s.protected} protected, ${s.busy} busy, ${s.migratable} migratable, ${s.unresolved} unresolved (${unresolvedExtra(inv)}). ${s.gone} ledger rows are already erased or archived (nothing on disk).`,
     '',
     `Disk: ${gb(inv.totals.allocated_bytes)} allocated, ${gb(inv.totals.logical_bytes)} logical; ${gb(inv.totals.migratable_allocated_bytes)} sits in migratable VMs. ${inv.shared_base_images.count} shared base images use ${gb(inv.shared_base_images.allocated_bytes)} more.`,
     '',
