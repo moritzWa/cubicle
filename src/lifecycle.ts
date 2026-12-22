@@ -157,7 +157,7 @@ export class Lifecycle {
 
   private leaseLive(c: Computer) {
     const l = this.ledger.leaseOf(c.id)
-    if (l && l.expires_at > Date.now()) return true
+    if (l && l.expires_at > this.ledger.clock()) return true
     // A session driving the VM directly through cua (space-lease) is using it too.
     return (this.svc.opts.rawLeases ?? rawLeases)(c.cua_id, this.now()).length > 0
   }
