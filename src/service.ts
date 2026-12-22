@@ -6,18 +6,34 @@
  * from an explicit create; disks are only deleted by a confirmed erase.
  */
 import { randomBytes } from 'node:crypto'
-import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs'
+import { existsSync, readFileSync, readdirSync, rmSync, statSync } from 'node:fs'
 import { join, resolve as resolvePath } from 'node:path'
-import { Ledger, newId, SHARED, UNASSIGNED, type Claim, type Computer, type Profile } from './ledger'
-import { ComputerLocks } from './locks'
+import { Ledger, StaleFence, newId, SHARED, UNASSIGNED, type Claim, type Computer, type Identity, type Operation, type Profile, type Project, type RetireState, type Version, type VersionKind } from './ledger'
+import { ComputerLocks, type Lease } from './locks'
+import { holdFor, type HoldDecision } from './holds'
 import { actorName, opencodeSessionInfo, type Caller } from './identity'
 import { ComputerUnavailable, type Backend, type Transport } from './backend/types'
 import { Vm } from './vm'
 import { rawLeases, sessionOf, type RawLease } from './signals'
 import { backupRoot } from './paths'
-import { archiveRoot, closeBrowsers, exportProfiles, findProfiles, importProfiles, listArchive } from './profiles'
+import {
+  BrowserWontClose, WORK_DIR, archiveRoot, checkBundle, checkProfileDbs, closeBrowsers, closeProfileBrowsers, exportProfiles, findProfiles, guestHasFiles, identityRoot,
+  importProfiles, listArchive, out as guestRun, prepareWorkspace, relToHome, restoreBundle, sha256File, strayFiles, workspaceRoot,
+} from './profiles'
 
 export class NotYours extends Error {}
+/** finish or checkpoint refused before anything changed; the reason says what to do. */
+export class Blocked extends Error {
+  constructor(readonly computer: Computer, readonly reason: string) {
+    super(`${computer.name} is not safe to retire: ${reason}`)
+  }
+}
+/** The computer is being checkpointed and retired; no new work starts on it. */
+export class Retiring extends Error {}
+/** Files outside the workspace: finishing would lose them. */
+export class StrayFiles extends Error {}
+/** Tests throw this from a fault hook to stand for the process dying at that point: no cleanup, no failure record. */
+export class InjectedCrash extends Error {}
 export class AdminOnly extends Error {}
 export class AdoptedProtected extends Error {}
 
@@ -74,6 +90,23 @@ export type ServiceOpts = {
   rawLeases?: (cuaId: string | null, at: number) => RawLease[]
   /** Title and gone-ness of the session behind an agent id. Default: OpenCode's history database. */
   sessionInfo?: (agentId: string) => { title: string | null; gone: boolean }
+  /** Crash or delay injection at the named boundaries of checkpoint and retirement (tests). */
+  fault?: (point: string, ctx: { computer: string }) => void | Promise<void>
+  /** How long superseded identity generations are kept. Default 7 days (CUBICLE_RETENTION_MS). */
+  retentionMs?: number
+  /** The migration hold decision for a computer (src/holds.ts). Default: holdFor on its VM handle and identity. */
+  holdCheck?: (c: Computer) => HoldDecision
+}
+
+export const DAY_MS = 86_400_000
+
+/** Chromium profiles open in the same or a newer major version, never an older one. Returns why not, or null. */
+export function incompatible(saved: string | null | undefined, runtime: string | null | undefined): string | null {
+  const major = (v?: string | null) => Number(v?.match(/^(\d+)\./)?.[1] ?? NaN)
+  const a = major(saved)
+  const b = major(runtime)
+  if (Number.isNaN(a) || Number.isNaN(b)) return null
+  return b < a ? `the saved profile was written by Chromium ${saved} and this computer has the older ${runtime}` : null
 }
 
 const slug = (s: string) => s.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 24) || 'computer'
@@ -164,6 +197,8 @@ export class Cubicle {
   private recheck(caller: Caller, c: Computer): Computer {
     const now = this.ledger.computer(c.id)
     if (!now || now.state === 'erased') throw new NotYours(`No computer "${c.name}" among yours.`)
+    if (now.retire_state && now.retire_state !== 'active' && now.retire_state !== 'retained')
+      throw new Retiring(`${now.name} is being saved and retired (${now.retire_state}); no new work can start on it. Create another computer from the same identity if you need one.`)
     if (caller.kind === 'admin' || now.owner === caller.agentId) return now
     if (now.owner !== SHARED) throw new NotYours(`No computer "${c.name}" among yours.`)
     this.takeClaim(caller, now)
@@ -225,8 +260,13 @@ export class Cubicle {
 
   // ---- lifecycle ----------------------------------------------------------
 
-  /** The only way a new computer comes into existence. */
-  async create(caller: Caller, name: string, opts: { backend?: string; owner?: string } = {}): Promise<Computer> {
+  /**
+   * The only way a new computer comes into existence. With an identity, the
+   * computer starts from a private copy of that identity's newest saved
+   * generation (restored before any browser starts); with a project, its
+   * saved workspace is restored into ~/work. Neither: the plain empty computer.
+   */
+  async create(caller: Caller, name: string, opts: { backend?: string; owner?: string; identity?: string; project?: string } = {}): Promise<Computer> {
     const owner = caller.kind === 'agent' ? caller.agentId : opts.owner
     if (!owner) throw new Error('an admin create needs an owner (--owner <agent>)')
     if (caller.kind === 'agent' && opts.owner && opts.owner !== caller.agentId) throw new AdminOnly('agents can only create computers for themselves')
@@ -242,30 +282,77 @@ export class Cubicle {
     const backend = this.backends[kind]
     if (!backend) throw new Error(`backend ${kind} is not configured`)
 
+    // Authorize and check the saved state before a VM is made: no grant, no usable generation, no computer.
+    let idn: Identity | null = null
+    let ver: Version | null = null
+    let proj: Project | null = null
+    let wsv: Version | null = null
+    if (opts.identity || opts.project) {
+      if (kind === 'e2b' || kind === 'cua-lume') throw new Error('identities and project workspaces are for the Linux Chromium computers')
+      if (opts.identity) {
+        idn = this.identityFor(caller, opts.identity)
+        ver = await this.usableDefault('identity', idn.id, idn.label)
+      }
+      if (opts.project) {
+        proj = this.projectFor(caller, opts.project, { create: true })
+        wsv = await this.usableDefault('workspace', proj.id, proj.label)
+      }
+    }
+
     const id = newId('cmp')
     const vmName = `${this.opts.prefix ?? 'cubicle-'}${slug(name)}-${id.slice(-4)}`
     const row = this.ledger.insertComputer({
       id, name, owner, backend: kind, cua_id: null, cua_uid: null, state: 'creating',
       image: null, chromium_version: null, profiles: [], disk_paths: [],
+      identity_id: idn?.id ?? null, base_version: ver?.id ?? null, project_id: proj?.id ?? null,
     })
+    const branch = idn ? this.ledger.createBranch({ identity_id: idn.id, base_version: ver?.id ?? null, runtime_id: id, agent_id: owner }) : null
+    if (branch) this.ledger.updateComputer(id, { branch_id: branch.id })
+    let made: Awaited<ReturnType<Backend['create']>> | null = null
     try {
-      const made = await backend.create(vmName)
+      made = await backend.create(vmName)
       const t = await backend.connect(made.handle)
       const chromium = (await t.sh("cat /etc/cubicle/chromium-version 2>/dev/null || true")).trim() || null
       this.transports.set(id, t)
+      let profiles: Profile[] = []
+      if (idn || proj) {
+        const why = ver ? incompatible(ver.browser_version, chromium) : null
+        if (why) throw new Error(`${why}; create the computer from a newer image or keep using an older one`)
+        await prepareWorkspace(t)
+        if (ver && ver.profiles.length) {
+          await restoreBundle(t, ver.bundle_path!, (ver.manifest.dirs as string[]) ?? [], ver.sha256)
+          profiles = ver.profiles.map((p) => ({ ...p, path: p.path.replace(/^~/, t.home) }))
+        }
+        if (wsv) await restoreBundle(t, wsv.bundle_path!, [WORK_DIR], wsv.sha256)
+      } else {
+        try {
+          await prepareWorkspace(t)
+        } catch (e: any) {
+          this.ledger.log('cubicle', id, 'workspace_prepare_failed', String(e?.message ?? e).slice(0, 200))
+        }
+      }
       this.ledger.updateComputer(id, {
         cua_id: made.handle, cua_uid: made.uid, image: made.image, disk_paths: made.diskPaths,
-        state: 'running', chromium_version: chromium, last_used_at: new Date().toISOString(),
+        state: 'running', chromium_version: chromium, last_used_at: new Date().toISOString(), profiles,
       })
       for (const e of made.events ?? []) this.ledger.log('cubicle', id, e.action, e.detail)
+      if (idn || proj) this.ledger.log(owner, id, 'checked_out', `${idn ? `identity ${idn.id} g${ver?.generation ?? 'none'}` : ''}${idn && proj ? ', ' : ''}${proj ? `project ${proj.id}` : ''}`)
     } catch (e: any) {
+      if (idn || proj) {
+        // Nothing of value is on a computer that never finished its restore: remove it rather than leave a half-restored one.
+        if (made) await backend.destroy(made.handle).catch(() => {})
+        this.transports.delete(id)
+        if (branch) this.ledger.closeBranch(branch.id)
+        this.ledger.updateComputer(id, { state: 'erased', cua_id: made?.handle ?? row.cua_id ?? vmName, disk_paths: [] })
+        this.ledger.log(owner, id, 'create_failed', String(e?.message ?? e).slice(0, 500))
+        throw e
+      }
       this.ledger.updateComputer(id, { state: 'unavailable', cua_id: row.cua_id ?? vmName })
       this.ledger.log(owner, id, 'create_failed', String(e?.message ?? e).slice(0, 500))
       throw e
     }
     return this.ledger.computer(id)!
   }
-
   /**
    * Admin only: register a VM Cubicle did not make, as it is. Reads its state
    * and identity; never starts, stops, renames, recreates or writes to it.
@@ -414,6 +501,7 @@ export class Cubicle {
     const c = this.resolve(caller, ref)
     if (c.adopted || c.owner === SHARED) throw new AdoptedProtected(`${c.name} (${c.id}) is adopted or shared; it is never archived`)
     if (c.state === 'archived') return c
+    this.assertNotHeld(c, 'archived')
     const backend = this.backend(c)
     await this.locks.run(c.id, async () => {
       const cur = this.recheck(caller, c)
@@ -429,6 +517,8 @@ export class Cubicle {
         const t = await backend.connect(cur.cua_id)
         await closeBrowsers(t)
         const dirs = await findProfiles(t, cur.profiles.map((p) => p.path))
+        // Project files in ~/work go with the profiles: archiving must not lose them.
+        if (dirs.length && (await guestHasFiles(t, WORK_DIR))) dirs.push(WORK_DIR)
         if (dirs.length) {
           const id = newId('bak')
           const stamp = new Date(this.now()).toISOString().replace(/[:.]/g, '-')
@@ -515,6 +605,462 @@ export class Cubicle {
     return this.ledger.computer(c.id)!
   }
 
+  // ---- identities and project workspaces -----------------------------------
+
+  private get retentionMs() {
+    return this.opts.retentionMs ?? (Number(process.env.CUBICLE_RETENTION_MS) || 7 * DAY_MS)
+  }
+
+  private async fault(point: string, c: Computer) {
+    await this.opts.fault?.(point, { computer: c.id })
+  }
+
+  private holdDecision(c: Computer): HoldDecision {
+    return (this.opts.holdCheck ?? ((x) => holdFor(x.cua_id ?? x.name, { uid: x.cua_uid })))(c)
+  }
+
+  /** Refuse a held, stale or unlisted VM (src/holds.ts fails closed). */
+  assertNotHeld(c: Computer, verb: string) {
+    const d = this.holdDecision(c)
+    if (d.held) throw new Blocked(c, `${verb} refused: held by the migration inventory (${d.verdict}): ${d.reasons.join('; ')}`)
+  }
+
+  private visibleSubjects(kind: VersionKind, caller: Caller): any[] {
+    return this.ledger.subjectsFor(kind, caller.kind === 'admin' ? null : caller.agentId)
+  }
+
+  /**
+   * An identity or project by id or label among those the caller was granted.
+   * One that exists but was not granted answers exactly like one that does
+   * not exist, so agents cannot discover each other's by probing.
+   */
+  private pickSubject(kind: VersionKind, caller: Caller, ref: string, need: 'use' | 'owner' = 'use'): any {
+    const noun = kind === 'identity' ? 'identity' : 'project'
+    const mine = this.visibleSubjects(kind, caller)
+    const hits = mine.filter((s) => s.id === ref || s.label === ref)
+    if (hits.length > 1) throw new NotYours(`"${ref}" is ambiguous (${hits.map((h) => h.id).join(', ')}); use the id`)
+    if (!hits.length) throw new NotYours(`No ${noun} "${ref}" among yours. Yours: ${mine.map((s) => s.label).join(', ') || '(none)'}.`)
+    const s = hits[0]
+    if (need === 'owner' && caller.kind === 'agent' && this.ledger.roleOf(kind, s.id, caller.agentId) !== 'owner')
+      throw new NotYours(`You may use ${noun} "${s.label}" but only its owner can change who else may.`)
+    return s
+  }
+
+  identityFor(caller: Caller, ref: string, need: 'use' | 'owner' = 'use'): Identity {
+    return this.pickSubject('identity', caller, ref, need)
+  }
+
+  projectFor(caller: Caller, ref: string, opts: { create?: boolean; need?: 'use' | 'owner' } = {}): Project {
+    try {
+      return this.pickSubject('workspace', caller, ref, opts.need)
+    } catch (e) {
+      if (opts.create && e instanceof NotYours && /^No project/.test(e.message)) return this.createProject(caller, ref)
+      throw e
+    }
+  }
+
+  private subjectOwner(caller: Caller, owner?: string) {
+    const o = caller.kind === 'agent' ? caller.agentId : owner
+    if (!o) throw new Error('an admin needs --owner <agent>')
+    if (caller.kind === 'agent' && owner && owner !== caller.agentId) throw new AdminOnly('agents can only create these for themselves')
+    return o
+  }
+
+  createIdentity(caller: Caller, label: string, opts: { owner?: string } = {}): Identity {
+    if (!NAME.test(label)) throw new Error(`bad identity name "${label}"`)
+    const owner = this.subjectOwner(caller, opts.owner)
+    if (this.ledger.subjectsFor('identity', owner).some((s: any) => s.label === label)) throw new Error(`you already have an identity named "${label}"`)
+    return this.ledger.createSubject('identity', label, owner, this.retentionMs) as Identity
+  }
+
+  createProject(caller: Caller, label: string, opts: { owner?: string } = {}): Project {
+    if (!NAME.test(label)) throw new Error(`bad project name "${label}"`)
+    const owner = this.subjectOwner(caller, opts.owner)
+    if (this.ledger.subjectsFor('workspace', owner).some((s: any) => s.label === label)) throw new Error(`you already have a project named "${label}"`)
+    return this.ledger.createSubject('workspace', label, owner, this.retentionMs) as Project
+  }
+
+  /** Let another agent use an identity or project. Only its owner (or the admin) can; '*' (every agent) is admin only. */
+  grantAccess(caller: Caller, kind: VersionKind, ref: string, toAgent: string) {
+    const s = this.pickSubject(kind, caller, ref, 'owner')
+    if (toAgent === '*' && caller.kind !== 'admin') throw new AdminOnly('only the owner of this machine can grant access to every agent')
+    if (toAgent !== '*' && !this.ledger.agent(toAgent)) throw new Error(`no agent ${toAgent}`)
+    this.ledger.grant(kind, s.id, toAgent, 'use', actorName(caller))
+    return s
+  }
+
+  revokeAccess(caller: Caller, kind: VersionKind, ref: string, fromAgent: string) {
+    const s = this.pickSubject(kind, caller, ref, 'owner')
+    if (fromAgent === s.owner) throw new Error('the owner keeps access')
+    this.ledger.revoke(kind, s.id, fromAgent, actorName(caller))
+    return s
+  }
+
+  /** What the caller may see of its identities: labels, counts and generations, never paths or contents. */
+  listIdentities(caller: Caller) {
+    return this.visibleSubjects('identity', caller).map((s: Identity) => {
+      const vs = this.ledger.versions('identity', s.id)
+      const d = vs.find((v) => v.id === s.default_version)
+      return {
+        id: s.id, label: s.label, role: caller.kind === 'admin' ? 'admin' : this.ledger.roleOf('identity', s.id, caller.agentId),
+        default_generation: d?.generation ?? null, saved_at: d?.created_at ?? null, versions_kept: vs.length, retention_days: s.retention_ms / DAY_MS,
+        profiles: d?.profiles.map((p) => ({ name: p.name, sites: p.sites, accounts: p.accounts })) ?? [],
+      }
+    })
+  }
+
+  listProjects(caller: Caller) {
+    return this.visibleSubjects('workspace', caller).map((s: Project) => {
+      const vs = this.ledger.versions('workspace', s.id)
+      const d = vs.find((v) => v.id === s.default_version)
+      return { id: s.id, label: s.label, default_generation: d?.generation ?? null, saved_at: d?.created_at ?? null, versions_kept: vs.length }
+    })
+  }
+
+  /** Saved generations of an identity or project, newest checkpoint first: metadata only. */
+  versionsOf(caller: Caller, kind: VersionKind, ref: string) {
+    const s = this.pickSubject(kind, caller, ref)
+    return this.ledger
+      .versions(kind, s.id, { discarded: true })
+      .reverse()
+      .map((v) => ({
+        generation: v.generation, state: v.state, is_default: s.default_version === v.id, saved_at: v.created_at, bytes: v.bytes,
+        kept_until: v.retention_deadline ? new Date(v.retention_deadline).toISOString() : null, branch: v.branch_id,
+      }))
+  }
+
+  /** The newest saved generation, checked on disk. A recorded default whose file is missing or altered is an error, never an empty start. */
+  private async usableDefault(kind: VersionKind, subjectId: string, label: string): Promise<Version | null> {
+    const v = this.ledger.defaultVersion(kind, subjectId)
+    if (!v) {
+      if (this.ledger.versions(kind, subjectId, { discarded: true }).length)
+        throw new Error(`"${label}" has saved history but no usable newest generation; nothing was opened. Ask the owner of this machine (cubicle identity versions).`)
+      return null
+    }
+    if (!v.bundle_path || !existsSync(v.bundle_path))
+      throw new Error(`"${label}" generation ${v.generation} is recorded but its saved file is missing; refusing to open an empty one. Ask the owner of this machine to recover it (docs/recovery.md).`)
+    if ((await sha256File(v.bundle_path)) !== v.sha256)
+      throw new Error(`"${label}" generation ${v.generation} does not match its recorded checksum (corrupt or replaced); refusing to open it.`)
+    return v
+  }
+
+  /** Bind a computer that was made the plain way to an identity and/or project, so it can be saved. */
+  private bind(caller: Caller, c: Computer, opts: { identity?: string; project?: string }): Computer {
+    let cur = c
+    if (opts.identity) {
+      const have = cur.identity_id ? this.ledger.identity(cur.identity_id) : null
+      if (have && have.label !== opts.identity && have.id !== opts.identity) throw new Error(`${c.name} is already bound to identity "${have.label}"`)
+      if (!have) {
+        const existing = this.visibleSubjects('identity', caller).find((s: any) => s.id === opts.identity || s.label === opts.identity)
+        const idn = existing ? this.identityFor(caller, opts.identity) : this.createIdentity(caller, opts.identity, { owner: c.owner })
+        const br = this.ledger.createBranch({ identity_id: idn.id, base_version: null, runtime_id: c.id, agent_id: c.owner })
+        this.ledger.updateComputer(c.id, { identity_id: idn.id, branch_id: br.id })
+      }
+    }
+    if (opts.project) {
+      const have = cur.project_id ? this.ledger.project(cur.project_id) : null
+      if (have && have.label !== opts.project && have.id !== opts.project) throw new Error(`${c.name} is already bound to project "${have.label}"`)
+      if (!have) this.ledger.updateComputer(c.id, { project_id: this.projectFor(caller, opts.project, { create: true }).id })
+    }
+    return this.ledger.computer(c.id)!
+  }
+
+  private guardSaveable(c: Computer) {
+    if (c.owner === SHARED || c.adopted) throw new AdoptedProtected(`${c.name} (${c.id}) is adopted or shared; it is never saved and retired`)
+    if (c.backend === 'cua-lume' || c.backend === 'e2b') throw new Blocked(c, 'macOS and cloud computers keep their own state; identities and finish are for the Linux Chromium computers')
+  }
+
+  private setRetire(id: string, state: RetireState, reason: string | null = null, actor = 'cubicle') {
+    this.ledger.updateComputer(id, { retire_state: state, retire_reason: reason })
+    this.ledger.log(actor, id, `retire_${state}`, reason ?? '')
+  }
+
+  private summary(c: Computer, op: Operation | null, note = '') {
+    const saved: Record<string, unknown> = {}
+    const iv = op?.version_id ? this.ledger.version('identity', op.version_id) : null
+    const wv = op?.workspace_version_id ? this.ledger.version('workspace', op.workspace_version_id) : null
+    if (iv) saved.identity = { label: this.ledger.identity(iv.subject_id)?.label, generation: iv.generation, is_default: this.ledger.identity(iv.subject_id)?.default_version === iv.id }
+    if (wv) saved.workspace = { label: this.ledger.project(wv.subject_id)?.label, generation: wv.generation, is_default: this.ledger.project(wv.subject_id)?.default_version === wv.id }
+    return { computer: c.name, state: c.retire_state ?? 'active', reason: c.retire_reason ?? null, saved, note }
+  }
+
+  /**
+   * Save this computer's browser identity and project files as a new
+   * generation, without retiring it. Closes the browser (verified); the next
+   * browser tool call opens it again.
+   */
+  async checkpoint(caller: Caller, ref: string | undefined, opts: { identity?: string; project?: string; actor?: string } = {}) {
+    const c0 = this.resolve(caller, ref)
+    this.guardSaveable(c0)
+    const actor = opts.actor ?? actorName(caller)
+    const c = this.bind(caller, c0, opts)
+    if (!c.identity_id && !c.project_id) throw new Blocked(c, 'no identity or project is bound; pass identity or project to say where to save')
+    const op = this.ledger.beginOp({ kind: 'checkpoint', computer_id: c.id, identity_id: c.identity_id ?? null, project_id: c.project_id ?? null, actor, state: 'checkpointing' })
+    try {
+      await this.locks.run(c.id, async (lease) => {
+        this.recheck(caller, c)
+        await this.saveState(c, op, lease, { final: 'done', retiring: false })
+      })
+    } catch (e) {
+      if (!(e instanceof InjectedCrash)) this.ledger.updateOp(op.id, { state: 'failed', detail: String((e as any)?.message ?? e).slice(0, 300) })
+      throw e
+    }
+    return this.summary(this.ledger.computer(c.id)!, this.ledger.op(op.id))
+  }
+
+  private retiredMatch(caller: Caller, ref: string) {
+    return this.ledger
+      .computers({ includeErased: true })
+      .find((c) => c.retire_state === 'retired' && (c.id === ref || c.name === ref) && (caller.kind === 'admin' || c.owner === caller.agentId))
+  }
+
+  /** Why this computer may not be retired right now, before anything changes. Throws Blocked. */
+  private retirable(c: Computer) {
+    this.guardSaveable(c)
+    const vm = (c.cua_id ?? '').split(':').pop() ?? ''
+    if (!vm.startsWith('cubicle-')) throw new Blocked(c, `its VM (${c.cua_id ?? 'none'}) is not named cubicle-*; Cubicle only retires VMs it named itself`)
+    if (c.state === 'archived') throw new Blocked(c, 'it is archived; there is no VM to save or delete')
+    const live = this.ledger.liveActivity(c.id)
+    if (live.length)
+      throw new Blocked(c, `${live.map((a) => `${a.kind} (${a.holder}${a.note ? `: ${a.note}` : ''}, until ${new Date(a.expires_at).toISOString()})`).join('; ')} still active; finish after it ends`)
+    this.assertNotHeld(c, 'retirement')
+  }
+
+  /**
+   * Task done: save the identity and project files, then retire the computer
+   * (delete its VM). Idempotent: repeating it continues or reports. Nothing is
+   * deleted unless the checkpoint is committed. A computer made the plain way
+   * needs identity and/or project to say where its state goes (or discard:true
+   * when nothing signed in and nothing worth keeping is on it).
+   */
+  async finish(caller: Caller, ref: string, opts: { identity?: string; project?: string; discard?: boolean; actor?: string } = {}) {
+    const done = this.retiredMatch(caller, ref)
+    if (done) return this.summary(done, this.ledger.ops(done.id).filter((o) => o.kind === 'finish').at(-1) ?? null, 'already retired')
+    const c0 = this.resolve(caller, ref)
+    const actor = opts.actor ?? actorName(caller)
+    this.retirable(c0)
+    const c = this.bind(caller, c0, opts)
+    if (!c.identity_id && !c.project_id) {
+      if (!opts.discard)
+        throw new Blocked(c, 'no identity or project is bound, so nothing would be saved. Pass identity (where its logins go) and/or project (where ~/work goes), or discard:true if nothing on it matters.')
+      if (c.profiles.some((p) => p.sites.length || p.accounts.length || p.last_verified_login))
+        throw new Blocked(c, 'it has browser profiles labelled with sites or accounts; give them an identity instead of discarding')
+    }
+    const op = this.ledger.beginOp({ kind: 'finish', computer_id: c.id, identity_id: c.identity_id ?? null, project_id: c.project_id ?? null, actor, state: 'requested' })
+    if (!c.identity_id && !c.project_id) this.ledger.updateOp(op.id, { detail: 'discard' })
+    this.setRetire(c.id, 'draining', null, actor)
+    await this.locks.run(c.id, (lease) => this.drive(c.id, op.id, lease, actor))
+    return this.summary(this.ledger.computer(c.id)!, this.ledger.op(op.id), 'saved and retired')
+  }
+
+  /** Walk a finish operation forward from wherever it stopped. Every step is idempotent. */
+  private async drive(computerId: string, opId: string, lease: Lease, actor: string) {
+    let c = this.ledger.computer(computerId)!
+    let op = this.ledger.op(opId)!
+    if (op.state === 'done') return
+    let phase = 'checkpoint'
+    try {
+      if (['requested', 'draining', 'checkpointing'].includes(op.state)) {
+        this.setRetire(c.id, 'checkpointing', null, actor)
+        this.ledger.updateOp(op.id, { state: 'checkpointing' })
+        if (op.detail === 'discard') this.ledger.updateOp(op.id, { state: 'published' })
+        else await this.saveState(c, op, lease, { final: 'published', retiring: true })
+        op = this.ledger.op(op.id)!
+      }
+      if (op.state === 'published') {
+        this.ledger.updateOp(op.id, { state: 'ready-to-retire' })
+        this.setRetire(c.id, 'ready-to-retire', null, actor)
+        op = this.ledger.op(op.id)!
+      }
+      if (op.state === 'ready-to-retire' || op.state === 'deleting') {
+        phase = 'delete'
+        this.setRetire(c.id, 'deleting', null, actor)
+        this.ledger.updateOp(op.id, { state: 'deleting' })
+        c = this.ledger.computer(c.id)!
+        lease.assertHeld()
+        await this.destroyRuntime(c)
+        await this.fault('retire:after-destroy', c)
+        this.transports.delete(c.id)
+        if (c.branch_id) this.ledger.closeBranch(c.branch_id)
+        this.ledger.updateComputer(c.id, { state: 'erased', retire_state: 'retired', retire_reason: null, disk_paths: [] })
+        this.ledger.updateOp(op.id, { state: 'done' })
+        this.ledger.log(actor, c.id, 'retired', `${c.cua_id ?? ''} deleted after checkpoint ${op.version_id ?? op.workspace_version_id ?? 'none (discard)'}`)
+      }
+    } catch (e: any) {
+      if (e instanceof InjectedCrash) throw e
+      const why =
+        e instanceof BrowserWontClose ? 'browser-did-not-exit'
+        : e instanceof StaleFence ? 'lease-lost'
+        : e instanceof StrayFiles ? 'unsaved-files'
+        : e instanceof Blocked ? 'held'
+        : phase === 'delete' ? 'delete-failed'
+        : 'checkpoint-failed'
+      const reason = `${why}: ${String(e?.message ?? e).slice(0, 240)}`
+      this.setRetire(computerId, 'retained', reason, actor)
+      this.ledger.updateOp(opId, { state: 'failed', detail: reason })
+      throw e
+    }
+  }
+
+  /** Delete the VM, once, only when it is still the VM we saved. A VM that is already gone is fine (retry after a crash). */
+  private async destroyRuntime(c: Computer) {
+    if (!c.cua_id) return
+    const backend = this.backend(c)
+    const st = await backend.status(c.cua_id)
+    if (st.status === 'missing') return
+    if (st.status === 'unreachable') throw new Error(`cannot reach the VM host to delete ${c.cua_id}: ${st.detail}`)
+    if (c.cua_uid && st.uid && st.uid !== c.cua_uid) throw new Error(`a different VM now carries the name ${c.cua_id}; refusing to delete it`)
+    this.assertNotHeld(c, 'deletion')
+    await backend.destroy(c.cua_id, { adopted: false })
+  }
+
+  /**
+   * Quiesce, save, validate and publish one checkpoint. Order: close the
+   * browser and verify it exited, read-check its databases, take the checkpoint
+   * sequence, write encrypted bundles (flushed, renamed, directory flushed),
+   * re-read them, then one short ledger transaction under the fencing token.
+   */
+  private async saveState(c0: Computer, op: Operation, lease: Lease, o: { final: string; retiring: boolean }) {
+    if (op.version_id || op.workspace_version_id) return
+    let c = this.ledger.computer(c0.id)!
+    const idn = c.identity_id ? this.ledger.identity(c.identity_id) : null
+    const proj = c.project_id ? this.ledger.project(c.project_id) : null
+    if (!idn && !proj) throw new Error('no identity or project is bound; nothing to save')
+    const t = await this.ensureRunning(c)
+    c = this.ledger.computer(c.id)!
+    const home = t.home
+    const dirs = await findProfiles(t, c.profiles.map((p) => p.path))
+    await closeProfileBrowsers(t, [...c.profiles.map((p) => p.name), ...dirs.map((d) => d.split('/').pop()!)])
+    lease.assertHeld()
+    await checkProfileDbs(t, dirs)
+    if (o.retiring) {
+      const stray = await strayFiles(t)
+      if (Object.keys(stray).length)
+        throw new StrayFiles(`files sit outside the workspace and would be lost (${Object.entries(stray).map(([d, n]) => `~/${d}: ${n}`).join(', ')}); move them into ~/${WORK_DIR} and finish again`)
+    }
+    const base = c.base_version ? this.ledger.version('identity', c.base_version) : null
+    if (idn && !dirs.length && base?.profiles.length) throw new Error('the browser profile it started from is gone from the computer; refusing to publish an empty one')
+    const hasWork = !!proj && (await guestRun(t, `cd ${JSON.stringify(home)} && [ -d ${WORK_DIR} ] && echo yes || true`)).trim() === 'yes'
+    const wantId = !!idn && dirs.length > 0
+    if (!wantId && !hasWork) throw new Error(idn ? 'there is no browser profile or workspace on this computer to save' : `${WORK_DIR} does not exist on this computer`)
+    const seq = this.ledger.assignCheckpointSeq(op.id)
+    await this.fault('checkpoint:quiesced', c)
+
+    type Bundle = Awaited<ReturnType<typeof exportProfiles>>
+    let idRes = null as Bundle | null
+    let wsRes = null as Bundle | null
+    let idMembers = 0
+    let wsMembers = 0
+    if (wantId) {
+      const dest = join(identityRoot(), idn!.id, `${op.id}.tar.gz.age`)
+      idRes = await exportProfiles(t, dirs, dest, { strict: true })
+      idMembers = await checkBundle(dest, dirs, idRes.sha256)
+    }
+    if (hasWork) {
+      const dest = join(workspaceRoot(), proj!.id, `${op.id}.tar.gz.age`)
+      wsRes = await exportProfiles(t, [WORK_DIR], dest, { strict: true, excludes: [], cookies: false })
+      wsMembers = await checkBundle(dest, [WORK_DIR], wsRes.sha256)
+    }
+    await this.fault('checkpoint:after-bundle', c)
+    lease.assertHeld()
+
+    const profiles: Profile[] = dirs.map((rel) => {
+      const rec = c.profiles.find((p) => relToHome(home, p.path) === rel)
+      return { name: rec?.name ?? rel.split('/').pop()!, path: `~/${rel}`, sites: rec?.sites ?? [], accounts: rec?.accounts ?? [], last_verified_login: rec?.last_verified_login ?? null }
+    })
+    const pub = this.ledger.publish({
+      op_id: op.id, holder: lease.holder, fence: lease.fence, final_state: o.final,
+      identity: idRes
+        ? {
+            identity_id: idn!.id, branch_id: c.branch_id ?? null, bundle_path: idRes.path, bytes: idRes.bytes, sha256: idRes.sha256, browser_version: c.chromium_version,
+            profiles, validation: 'checksum+listed',
+            manifest: { kind: 'identity-bundle', dirs, members: idMembers, cookie_rows: idRes.cookie_rows, tar: 'strict', seq },
+          }
+        : undefined,
+      workspace: wsRes
+        ? { project_id: proj!.id, bundle_path: wsRes.path, bytes: wsRes.bytes, sha256: wsRes.sha256, browser_version: null, validation: 'checksum+listed', manifest: { kind: 'workspace-bundle', dirs: [WORK_DIR], members: wsMembers, tar: 'strict', seq } }
+        : undefined,
+    })
+    await this.fault('checkpoint:after-commit', c)
+    return pub
+  }
+
+  /**
+   * Called by the sweep: continue finish operations whose process died, and
+   * flag retirements that stopped without a journal. Never touches an
+   * operation whose lease is still live (another process is working on it).
+   */
+  async reconcile(): Promise<{ computer: string; action: string; why: string }[]> {
+    const out: { computer: string; action: string; why: string }[] = []
+    for (const op of this.ledger.openOps()) {
+      const c = this.ledger.computer(op.computer_id)
+      if (!c) {
+        this.ledger.updateOp(op.id, { state: 'failed', detail: 'computer record is gone' })
+        continue
+      }
+      const l = this.ledger.leaseOf(c.id)
+      if (l && l.expires_at > this.ledger.clock()) continue
+      if (op.kind === 'checkpoint') {
+        this.ledger.updateOp(op.id, { state: 'failed', detail: 'interrupted before it published; the previous generation is unchanged' })
+        out.push({ computer: c.name, action: 'checkpoint_abandoned', why: 'its process died before publishing; the computer is intact, retry when needed' })
+        continue
+      }
+      try {
+        await this.locks.run(c.id, (lease) => this.drive(c.id, op.id, lease, 'cubicle-sweep'))
+        out.push({ computer: c.name, action: 'retire_resumed', why: `continued ${op.state} after an interrupted finish` })
+      } catch (e: any) {
+        if (e instanceof InjectedCrash) throw e
+        out.push({ computer: c.name, action: 'retire_failed', why: String(e?.message ?? e).slice(0, 200) })
+      }
+    }
+    const open = new Set(this.ledger.openOps().map((o) => o.computer_id))
+    for (const c of this.ledger.computers())
+      if (['draining', 'checkpointing', 'ready-to-retire', 'deleting'].includes(c.retire_state ?? 'active') && !open.has(c.id)) {
+        this.setRetire(c.id, 'retained', 'interrupted: no operation record; the computer and its saved generations are intact', 'cubicle-sweep')
+        out.push({ computer: c.name, action: 'retire_retained', why: 'no operation record' })
+      }
+    return out
+  }
+
+  /** Delete superseded generations past their recovery window, and orphan bundle files nothing references. */
+  async pruneStores(): Promise<{ discarded: number; orphans: number }> {
+    let discarded = 0
+    let orphans = 0
+    for (const kind of ['identity', 'workspace'] as VersionKind[])
+      for (const v of this.ledger.expiredVersions(kind)) {
+        if (v.bundle_path) rmSync(v.bundle_path, { force: true })
+        this.ledger.markDiscarded(kind, v.id)
+        discarded++
+      }
+    const referenced = this.ledger.referencedBundles()
+    const openOps = new Set(this.ledger.openOps().map((o) => o.id))
+    const cutoff = this.ledger.clock() - this.retentionMs
+    for (const root of [identityRoot(), workspaceRoot()]) {
+      if (!existsSync(root)) continue
+      for (const sub of readdirSync(root)) {
+        const dir = join(root, sub)
+        if (!statSync(dir).isDirectory()) continue
+        for (const file of readdirSync(dir)) {
+          const p = join(dir, file)
+          if (referenced.has(p) || openOps.has(file.split('.')[0]!) || statSync(p).mtimeMs > cutoff) continue
+          rmSync(p, { force: true })
+          orphans++
+        }
+      }
+    }
+    return { discarded, orphans }
+  }
+
+  /** Record that a person is at the viewer, or a computation must keep running, so the computer is not retired under them. */
+  holdActivity(caller: Caller, ref: string | undefined, kind: 'takeover' | 'execution' | 'wake', seconds: number, note = '') {
+    const c = this.resolve(caller, ref)
+    return this.ledger.holdActivity({ computer_id: c.id, kind, holder: actorName(caller), note, ttlMs: Math.max(1, seconds) * 1000 })
+  }
+
+  dropActivity(caller: Caller, ref: string | undefined, kind: 'takeover' | 'execution' | 'wake') {
+    const c = this.resolve(caller, ref)
+    this.ledger.dropActivity(c.id, kind, caller.kind === 'admin' ? null : actorName(caller))
+  }
   // ---- browser profiles ---------------------------------------------------
 
   /** Record that a profile exists on a computer, and optionally what it is signed into. */

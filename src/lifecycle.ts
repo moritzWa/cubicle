@@ -10,6 +10,12 @@
  *   pending wake-up and is not paused in BetterAgentView, that is neither
  *   adopted nor shared, gets its browser profiles saved as an encrypted archive
  *   and then its VM and disk deleted. Using its name restores it.
+ * - Reconcile and prune: a finish whose process died continues from its
+ *   journal (never past a missing checkpoint); superseded identity
+ *   generations past their recovery window (7 days) and orphan bundles go.
+ *   A computer made from an identity or project is saved (checkpoint) before
+ *   it sleeps, and after the 14 days it is finished (saved, then deleted)
+ *   instead of archived; one finished by its agent retires at once.
  * - Nightly: between 01:00 and 07:00 local time, each adopted shared computer
  *   with browser profiles gets one encrypted, cache-free profile archive per
  *   night, written off this Mac (iCloud Drive) unless it holds work accounts.
@@ -26,7 +32,7 @@ import { randomBytes } from 'node:crypto'
 import { ADMIN } from './identity'
 import { newId, SHARED, UNASSIGNED, type Backup, type Computer } from './ledger'
 import type { Transport } from './backend/types'
-import type { Cubicle } from './service'
+import { Blocked, type Cubicle } from './service'
 import { fileSignals, rawLeases, sessionOf, type SessionSignals } from './signals'
 import { browserRunning, closeBrowsers, cookieRows, exportProfiles, findProfiles, importProfiles, isWorkAccount, archiveRoot, listArchive } from './profiles'
 
@@ -169,8 +175,15 @@ export class Lifecycle {
       out.push({ computer: c.name, action, why })
       if (!this.opts.dryRun) this.ledger.log('cubicle-sweep', c.id, action, why)
     }
+    if (!this.opts.dryRun) {
+      // A finish whose process died continues from its journal; old generations and orphan bundles expire.
+      for (const r of await this.svc.reconcile()) note({ name: r.computer } as Computer, r.action, r.why)
+      const pruned = await this.svc.pruneStores()
+      if (pruned.discarded || pruned.orphans) out.push({ computer: '-', action: 'pruned', why: `${pruned.discarded} expired generations, ${pruned.orphans} orphan bundles` })
+    }
     for (const c of this.ledger.computers()) {
       if (this.opts.only && !this.opts.only.test(c.name)) continue
+      if (['draining', 'checkpointing', 'ready-to-retire', 'deleting'].includes(c.retire_state ?? 'active')) continue
       try {
         // Covers VMs booted outside Cubicle or before it did this itself.
         if (c.state === 'running' && c.cua_id && !this.opts.dryRun) this.svc.backendOf(c).yieldCpu?.(c.cua_id)
@@ -206,6 +219,15 @@ export class Lifecycle {
     if (this.opts.dryRun) return void out.push({ computer: c.name, action: 'would_sleep', why })
     // The VM may already be off (stopped outside Cubicle); then only the ledger changes.
     const st = c.cua_id ? await this.svc.backendOf(c).status(c.cua_id) : { status: 'missing' as const }
+    if (st.status === 'running' && (c.identity_id || c.project_id)) {
+      // Save the identity and project files before the computer sleeps, so a lost disk costs nothing.
+      try {
+        await this.svc.checkpoint(ADMIN, c.id, { actor: 'cubicle-sweep' })
+        out.push({ computer: c.name, action: 'checkpointed', why: 'before sleeping' })
+      } catch (e: any) {
+        note(c, 'checkpoint_failed', String(e?.message ?? e).slice(0, 300))
+      }
+    }
     if (st.status === 'running') await this.svc.stop(ADMIN, c.id, { actor: 'cubicle-sweep', reason: why, sleep: true })
     else if (st.status === 'stopped') this.ledger.updateComputer(c.id, { state: 'stopped' })
     out.push({ computer: c.name, action: 'slept', why })
@@ -215,9 +237,27 @@ export class Lifecycle {
     const block = this.archiveBlock(c)
     if (block) return
     const why = `stopped and unused ${Math.round((this.now() - this.lastActivity(c)) / DAY)} d, no pending wake-up`
-    if (this.opts.dryRun) return void out.push({ computer: c.name, action: 'would_archive', why })
-    await this.svc.archive(ADMIN, c.id, { reason: why })
-    out.push({ computer: c.name, action: 'archived', why })
+    const bound = !!(c.identity_id || c.project_id)
+    if (this.opts.dryRun) return void out.push({ computer: c.name, action: bound ? 'would_retire' : 'would_archive', why })
+    if (bound) {
+      // Computers made from an identity or project are disposable: save both, then delete the VM. A retained one waits for a person or an explicit finish.
+      if (c.retire_state === 'retained') return
+      try {
+        await this.svc.finish(ADMIN, c.id, { actor: 'cubicle-sweep' })
+        out.push({ computer: c.name, action: 'retired', why })
+      } catch (e: any) {
+        if (e instanceof Blocked) out.push({ computer: c.name, action: 'retire_blocked', why: e.reason.slice(0, 200) })
+        else throw e
+      }
+      return
+    }
+    try {
+      await this.svc.archive(ADMIN, c.id, { reason: why })
+      out.push({ computer: c.name, action: 'archived', why })
+    } catch (e: any) {
+      if (e instanceof Blocked) out.push({ computer: c.name, action: 'archive_held', why: e.reason.slice(0, 200) })
+      else throw e
+    }
   }
 
   // ---- nightly off-machine profile backups ---------------------------------

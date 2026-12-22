@@ -10,7 +10,8 @@ export const tempHome = () => mkdtempSync(join(tmpdir(), 'cubicle-test-'))
 
 export function setup(home = tempHome(), opts: Partial<ServiceOpts> = {}, fake = new FakeBackend()) {
   const ledger = new Ledger(join(home, 'ledger.db'), join(home, 'ledger.json'))
-  const svc = new Cubicle(ledger, { fake }, { defaultBackend: 'fake', prefix: 'cubicle-test-', ...opts })
+  // The migration hold list is tested on its own (test/holds.test.ts and the retirement tests); here every VM is free to touch.
+  const svc = new Cubicle(ledger, { fake }, { defaultBackend: 'fake', prefix: 'cubicle-test-', holdCheck: () => ({ held: false, verdict: 'migratable', reasons: [] }), ...opts })
   const agent = (name: string): Caller => {
     const { token } = issueToken(ledger, { name })
     return callerFromToken(ledger, token, {})
