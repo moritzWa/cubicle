@@ -47,6 +47,9 @@ apt-get install -y --no-install-recommends \
   fonts-dejavu-core fonts-liberation xdg-utils psmisc \
   chromium chromium-common
 apt-mark hold chromium chromium-common >/dev/null
+# Preserve session-only cookies on ordinary close/restore. Keep this separate from other policies.
+mkdir -p /etc/chromium/policies/managed
+printf '%s\n' '{"RestoreOnStartup":1}' > /etc/chromium/policies/managed/cubicle-session.json
 # Ubuntu 24.04 blocks unprivileged user namespaces, which Chromium's sandbox needs; keep the sandbox on and lift the restriction.
 echo 'kernel.apparmor_restrict_unprivileged_userns = 0' > /etc/sysctl.d/60-cubicle-userns.conf
 

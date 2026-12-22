@@ -28,6 +28,8 @@ import { backupQemuDisk, restoreQemuDisk } from '../backup'
 import { admitArgv, lowerPriority, vmPids, type Admit } from '../bouncer'
 import { cubicleHome } from '../paths'
 import { installNetworkPolicy, netdevArg, netModeFor, type NetMode } from './qemu-net'
+import { withImageLock } from './qemu-image-lock'
+import { strictImageReferences } from './qemu-image-refs'
 
 export const qemuPrefix = () => process.env.CUBICLE_QEMU_PREFIX ?? 'cubicle-'
 export const vmsRoot = () => process.env.CUBICLE_QEMU_VMS ?? `${cubicleHome()}/vms`
@@ -163,20 +165,7 @@ export function assertOurs(handle: string) {
 
 /** Every record under vmsRoot, plus every base image a backup still needs: what image GC must not delete. */
 export function imageReferences(): Map<string, string[]> {
-  const refs = new Map<string, string[]>()
-  const add = (p: string, who: string) => refs.set(p, [...(refs.get(p) ?? []), who])
-  for (const n of existsSync(vmsRoot()) ? readdirSync(vmsRoot()) : []) {
-    const r = readRecord(n)
-    if (r) add(r.base.path, `vm:${n}`)
-  }
-  const backups = process.env.CUBICLE_BACKUP_DIR ?? `${cubicleHome()}/backups`
-  for (const n of existsSync(backups) ? readdirSync(backups) : []) {
-    try {
-      const m = JSON.parse(readFileSync(join(backups, n, 'manifest.json'), 'utf8'))
-      for (const b of m.original_bases ?? []) add(b, `backup:${n}`)
-    } catch {}
-  }
-  return refs
+  return strictImageReferences()
 }
 
 // ---- processes and ports ------------------------------------------------------
@@ -421,6 +410,10 @@ export class QemuBackend implements Backend {
   }
 
   async create(name: string, co: CreateOpts = {}): Promise<Created> {
+    return withImageLock(() => this.createLocked(name, co))
+  }
+
+  private async createLocked(name: string, co: CreateOpts): Promise<Created> {
     assertOurs(name)
     name = bare(name)
     const dir = vmDirOf(name)
@@ -667,6 +660,10 @@ export class QemuBackend implements Backend {
   }
 
   async destroy(handle: string, _opts: VmOpts = {}) {
+    return withImageLock(() => this.destroyLocked(handle))
+  }
+
+  private async destroyLocked(handle: string) {
     assertOurs(handle)
     const name = bare(handle)
     const dir = resolve(vmDirOf(name))
@@ -691,6 +688,10 @@ export class QemuBackend implements Backend {
   }
 
   async backup(handle: string, dir: string, _opts: VmOpts = {}): Promise<BackupResult> {
+    return withImageLock(() => this.backupLocked(handle, dir))
+  }
+
+  private async backupLocked(handle: string, dir: string): Promise<BackupResult> {
     assertOurs(handle)
     const name = bare(handle)
     const st = await this.status(name)
@@ -703,6 +704,10 @@ export class QemuBackend implements Backend {
 
   /** A new computer named name whose disk (keyring, profiles, everything) is the backup's. It gets fresh keys through a new cloud-init instance. */
   async restore(dir: string, name: string): Promise<Created> {
+    return withImageLock(() => this.restoreLocked(dir, name))
+  }
+
+  private async restoreLocked(dir: string, name: string): Promise<Created> {
     assertOurs(name)
     name = bare(name)
     if (existsSync(vmDirOf(name))) throw new Error(`a computer named ${name} already exists; erase it or restore under another name`)

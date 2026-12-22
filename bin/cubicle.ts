@@ -30,6 +30,8 @@ ________________|_|________________
 const usage = `${LOGO}
 cubicle doctor [computer]              check the setup, and the IP each running computer's browser appears from
 cubicle backend [qemu|cua-qemu|...]    which backend new computers get; with a name, set it (doctor shows what still needs Cua)
+cubicle images validate|promote <filename> | rollback | gc [--apply]
+                                       QEMU image lifecycle; gc previews unless --apply; validate boots disposable VMs
 cubicle skill install [--dir <path>]   install the cubicle-accounts skill for Claude Code, OpenCode and Codex
 cubicle inventory [--json|--md] [--no-write]      read-only: is each Cua VM and ledger row safe to migrate, and who
                                        uses it? Verdicts protected/busy/migratable/unresolved; writes only the
@@ -123,6 +125,15 @@ if (cmd === 'backend') {
   } catch (e: any) {
     die(e.message)
   }
+  process.exit(0)
+}
+
+if (cmd === 'images') {
+  // Admin CLI only. Do not construct the service or write the ledger.
+  try {
+    const { imageCommand } = await import('../src/backend/qemu-image-lifecycle')
+    console.log(JSON.stringify(await imageCommand(rest), null, 2))
+  } catch (e: any) { die(e.message) }
   process.exit(0)
 }
 

@@ -18,7 +18,7 @@ Dependencies and licenses: [licenses-runtime.md](licenses-runtime.md) (zero FSL 
 ```text
 ~/.cubicle/images/cubicle-linux-<date>-<sha12>.qcow2    immutable base (read-only file), named by its sha256
 ~/.cubicle/images/<same>.qcow2.json                      manifest: packages, licenses, chromium debs, source checksums
-~/.cubicle/images/current.json                           {file, sha256}: the base new computers use
+~/.cubicle/images/current.json                           {file, sha256, rollback?}: the base new computers use
 ~/.cubicle/vms/<name>/                                   one directory per computer (0700)
     vm.json         registry record: uid, base path + sha256, memory, cpus, ssh port, pid, last boot timing
     disk.qcow2      per-computer overlay on the base (backing file = base, ~16 MB after create + provisioning)
@@ -47,8 +47,8 @@ Cubicle owns all of it. The registry is the directory plus `vm.json`. The identi
   outside `~/.cubicle/vms` or for a name without the prefix).
 * **Names.** Only names starting with `CUBICLE_QEMU_PREFIX` (default `cubicle-`) are touched; tests use
   `cubicle-test-qemu-`. `personal-chromium`, the Macs and the raw Spaces are unknown to this registry.
-* **Image references.** `imageReferences()` returns, per base image, the VMs (`vm.json`) and backups
-  (`manifest.json` `original_bases`) that need it. Image GC must delete only images with no references.
+* **Image references.** `imageReferences()` returns current/rollback, every VM's recorded base and actual
+  overlay chain, and nested backups' original bases and actual chains. Unresolved references throw; GC fails closed.
 * **Backups.** `backup()` reuses `backupQemuDisk` (APFS clone of overlay, efivars and every backing image,
   rebased to relative paths; `clone: true` in the real test). `restore()` makes a new computer from a backup
   with a new cloud-init instance, so it gets fresh SSH keys and its own hostname; the guest's disk, including
@@ -85,7 +85,7 @@ file and `apt-mark hold`).
 1. Download `release-20261213` from cloud-images.ubuntu.com; verify the image's sha256 against `SHA256SUMS`, and
    `SHA256SUMS` against Canonical's signature (key fingerprint pinned in `qemu-image.ts`).
 2. Boot it on a throwaway overlay with a cloud-init seed (user `cua`, build key) through the same backend code.
-3. Run `vmagent/image/provision-guest.sh` in it: purge snapd and the apt timers; add the xtradeb PPA (key
+3. Install the restricted-network proxy policy, then run `vmagent/image/provision-guest.sh` in it: purge snapd and the apt timers; add the xtradeb PPA (key
    fingerprint pinned, only `chromium` and `chromium-common` allowed from it) and install Chromium; install
    Xtigervnc (X server and VNC server in one, loopback only, no auth because nothing but loopback inside the guest
    can reach it), openbox, `xdotool`, `wmctrl`, `xclip`, `maim`, `x11-utils`, AT-SPI and `pyatspi`, `dbus-user-session`,
@@ -215,8 +215,8 @@ What this changes for a guest, honestly:
 * No direct route: `ip route` has only the `10.0.2.0/24` link. Anything that ignores proxy settings (a program that
   opens its own sockets, `git` over `ssh`, `dig`), and anything that is not TCP (`ping`, raw UDP, QUIC, WebRTC
   direct), gets no connection. Chromium falls back from QUIC to TCP by itself.
-* `CUBICLE_QEMU_NET=open` (and image builds, `network: 'open'`, recorded as `net` in `vm.json`) drops `restrict=on`: the old
-  unfiltered NAT, for debugging only.
+* `CUBICLE_QEMU_NET=open` (or explicit `network: 'open'`, recorded as `net` in `vm.json`) drops `restrict=on`: the old
+  unfiltered NAT, for debugging only. Image builds and compatibility validation refuse that override and use restricted networking.
 * `cubicle egress` is for cloud computers; qemu computers have no `direct` mode ([egress](egress.md)). `cubicle doctor`
   reports the IP a qemu computer appears from, through the gateway.
 * Cost: one `bun` start per connection. 30 sequential HTTPS requests with `curl` took 6.3 s (0.2 s each including TLS).
@@ -270,8 +270,8 @@ other than 11.1.4.
    one process per connection.
 2. ~~Service integration~~ done for viewers (above) and for identities/finish (identities-experiments.md, the same
    experiment re-run on this backend). Still open: nothing flips the default; that is a decision after migration.
-3. Image lifecycle: GC using `imageReferences()`, scheduled rebuilds, a tested upgrade/rollback of Chromium on a
-   cloned identity generation, snapshot-pinned apt for bit-for-bit rebuilds, signing the manifest.
+3. Image lifecycle commands, fail-closed chain-aware GC and synthetic identity checks are implemented (below).
+   Still open: validating a distinct Chromium release, scheduled rebuilds, snapshot-pinned apt and manifest signing.
 4. A warm pool or direct-kernel boot to close the 14 s vs 8 s create gap; suspend (`savevm`) for `suspend()`.
 5. Migration of existing Cua VMs (inventory and holds first, per the plan): these are different disks and guests;
    nothing here reads them.
@@ -293,3 +293,86 @@ other than 11.1.4.
   PATH, and `lume serve` is run by Spaces today), the Cua-built macOS image, and the guest Cua Driver with its permission
   grants. The two shared Macs are still registered as `cua-lume` until their gated cutover.
 * **The default is still `cua-qemu`.** Flipping it (`cubicle backend qemu`) is a separate decision.
+
+## Explicit image lifecycle
+
+Builds now produce **candidates only**, including the first build. `--no-current`
+is accepted for old scripts but is redundant. Nothing switches the shared image
+pointer without an explicit promotion. Existing runtime overlays are never
+rebased or upgraded in place.
+
+```sh
+# Build, then copy the exact filename printed by the builder:
+python3 ~/.claude/scripts/heavy-job.py --wait -- bun src/backend/qemu-image.ts build
+# Validation boots only disposable cubicle-test-image-* computers:
+python3 ~/.claude/scripts/heavy-job.py --wait -- bun bin/cubicle.ts images validate cubicle-linux-YYYYMMDD-<sha12>.qcow2
+cubicle images promote cubicle-linux-YYYYMMDD-<sha12>.qcow2
+cubicle images rollback
+cubicle images gc             # preview only
+cubicle images gc --apply     # explicit deletion
+```
+
+Use the **same** `CUBICLE_HOME`, `CUBICLE_QEMU_IMAGES`, `CUBICLE_QEMU_VMS`
+and `CUBICLE_BACKUP_DIR` for the backend and these commands. They inventory that
+installation, not arbitrary external QEMU disks. Do not point GC at a shared
+image store while hiding one of its runtime/backup roots through overrides.
+External `qemu-img`, direct filesystem changes and older Cubicle processes
+without the lifecycle lock must not mutate this installation during lifecycle
+operations. Stop those old clients before enabling GC; no shared service
+restart is implicit.
+
+Validation recomputes the full SHA-256, checks immutable regular files, matching
+filename/manifest, provenance fields, package/license inventory, empty prohibited
+software/license scans, flat backing layout and a clean `qemu-img check`.
+Provenance fields record the builder's signed-source verification; inspection
+does not independently reproduce the OS build or audit every package's source.
+
+A random synthetic identity is created in a disposable source VM, closed and
+copied as a complete user-data directory to a private candidate VM. A
+loopback-only fixture checks an actual server-authenticated persistent HttpOnly
+cookie, localStorage, IndexedDB, active service-worker registration and
+CacheStorage content. The original source VM is then rebooted and its untouched
+profile checked for rollback. No real profiles, accounts or identity-store
+generations are opened. Both VMs retain restricted networking. The report is
+bound to candidate checksum, candidate manifest, source image and source
+manifest; changing current or either manifest requires validation again.
+First-image bootstrap validates two private copies of the candidate itself.
+
+Promotion atomically replaces `current.json` with `{file, sha256, rollback}`.
+Images and manifests are fsynced before pointer changes. Reports and pointers
+are fsynced before rename, followed by a directory fsync. The former current image is retained as rollback. Rollback
+swaps these two pointers; it never edits an existing runtime or profile.
+**Do not downgrade a profile modified by a newer browser.** Restore its retained,
+untouched pre-upgrade identity generation instead. This command does not migrate
+the identity store, and the synthetic check is not universal site-login
+portability evidence. Hardware-bound sessions still need supported
+reauthentication.
+
+GC counts current and rollback pointers, every registered VM's recorded base
+**and actual complete overlay/backing chain**, and recursively nested disk
+backups' original bases and actual chains. Stopped VMs and restored private bases
+are included. Missing metadata, missing original bases, corrupt/locked/unresolved
+chains, unrecognized backup files and partial runtime directories abort the
+whole GC before deletion. This deliberately blocks GC for unresolved legacy
+profile-only backups too; reconcile them explicitly rather than assuming they
+hold no references. Only immutable, validated-format, managed flat base images
+with no references are deleted. A replaced rollback image still needed by a VM
+or backup remains retained. GC is not a legacy-VM or backup deletion command.
+
+Create, restore, backup, destroy, image builds, validation, promotion, rollback
+and GC share `images/.lifecycle-lock`. Contending clients wait a bounded period
+(default 900000 ms; `CUBICLE_QEMU_IMAGE_LOCK_WAIT_MS` overrides it).
+There is no TTL lock stealing. A crashed owner leaves a recovery hold;
+inspect `owner.json`, reconcile that process and any partial runtime/backup
+before manually removing the lock. An unknown directory is never auto-deleted.
+The lock serializes reference changes/boot, not ongoing browser use in separate
+computers. Direct `backupQemuDisk` callers outside this backend must be quiesced.
+
+Acceptance tests:
+`test/qemu-image-lifecycle.test.ts` uses real tiny qcow2 chains without booting a
+VM. `CUBICLE_REAL_QEMU_IMAGES=1 bun test test/qemu-image.integration.test.ts
+--timeout 3600000` exercises real HVF VMs and private image copies, promotion,
+rollback retention and fail-closed GC. That test re-encodes the same installed
+Chromium image: it proves the image transition and compatibility-check machinery,
+not compatibility with a different Chromium release. Validate every genuinely
+new browser candidate separately before promoting it.

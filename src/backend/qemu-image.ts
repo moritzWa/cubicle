@@ -15,6 +15,8 @@ import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { QemuBackend, imagesRoot, readRecord, sha256File, vmDirOf, qemuPrefix } from './qemu'
 import { randomBytes } from 'node:crypto'
+import { withImageLock } from './qemu-image-lock'
+import { installNetworkPolicy, GUEST_PROXY_URL } from './qemu-net'
 
 export const UBUNTU = {
   release: 'release-20261213',
@@ -78,23 +80,30 @@ export async function fetchUbuntu(keep: boolean) {
 const read = async (t: { readFile(p: string): Promise<Uint8Array> }, p: string) => new TextDecoder().decode(await t.readFile(p))
 
 export async function buildImage(o: { keepDownload?: boolean; setCurrent?: boolean } = {}) {
+  if (o.setCurrent) throw new Error('build only creates a candidate; use qemu-image-lifecycle.ts validate then promote')
+  return withImageLock(() => buildCandidate(o))
+}
+
+async function buildCandidate(o: { keepDownload?: boolean; setCurrent?: boolean }) {
   const t0 = Date.now()
   const dl = await fetchUbuntu(!!o.keepDownload)
-  const backend = new QemuBackend({ provision: async () => {} })
+  const backend = new QemuBackend({ provision: async () => {}, installAgents: async () => {} })
   const name = `${qemuPrefix()}build-${randomBytes(2).toString('hex')}`
   const script = await Bun.file(`${import.meta.dir}/../../vmagent/image/provision-guest.sh`).text()
   let out = ''
   try {
     log(`booting ${name} from ${UBUNTU.file}`)
-    await backend.create(name, { base: { path: dl.img, sha256: dl.sha, size: statSync(dl.img).size }, diskGb: 10, desktop: false, provision: false, network: 'open' })
+    if (process.env.CUBICLE_QEMU_NET === 'open') throw new Error('image builds require restricted networking')
+    await backend.create(name, { base: { path: dl.img, sha256: dl.sha, size: statSync(dl.img).size }, diskGb: 10, desktop: false, provision: false, network: 'restricted' })
     const t = await backend.connect(name).catch(async () => {
       const { QemuTransport } = await import('./qemu')
       return new QemuTransport(name)
     })
     await t.sh('cloud-init status --wait', 300_000)
+    await installNetworkPolicy(t)
     await t.writeFile('/tmp/provision-guest.sh', script)
     log('running provision-guest.sh in the guest (apt over the NAT)')
-    const p = t.spawn('sudo bash /tmp/provision-guest.sh 2>&1')
+    const p = t.spawn(`sudo env ALL_PROXY=${GUEST_PROXY_URL} NO_PROXY=localhost,127.0.0.1,::1 bash /tmp/provision-guest.sh 2>&1`)
     const dec = new TextDecoder()
     for await (const chunk of p.stdout as any as AsyncIterable<Uint8Array>) {
       const s = dec.decode(chunk)
@@ -127,6 +136,10 @@ export async function buildImage(o: { keepDownload?: boolean; setCurrent?: boole
     const date = new Date().toISOString().slice(0, 10).replace(/-/g, '')
     const file = `cubicle-linux-${date}-${sha.slice(0, 12)}.qcow2`
     const final = join(imagesRoot(), file)
+    if (existsSync(final)) {
+      rmSync(tmp)
+      throw new Error(`immutable image already exists: ${final}`)
+    }
     renameSync(tmp, final)
     chmodSync(final, 0o444)
     const info = JSON.parse(Bun.spawnSync([QEMU_IMG(), 'info', '--output=json', final], { stdout: 'pipe' }).stdout.toString())
@@ -138,7 +151,7 @@ export async function buildImage(o: { keepDownload?: boolean; setCurrent?: boole
       ...facts,
     }
     writeFileSync(`${final}.json`, JSON.stringify(manifest, null, 1) + '\n')
-    if (o.setCurrent !== false) writeFileSync(join(imagesRoot(), 'current.json'), JSON.stringify({ file, sha256: sha }) + '\n')
+    log('candidate only: validate and explicitly promote with qemu-image-lifecycle.ts')
     log(`built ${final} (${(manifest.file_size / 1e9).toFixed(2)} GB, virtual ${(manifest.virtual_size / 2 ** 30).toFixed(0)} GiB)`)
     return { path: final, manifest }
   } finally {
@@ -153,6 +166,6 @@ if (import.meta.main) {
     console.error('usage: bun src/backend/qemu-image.ts build [--keep-download] [--no-current]')
     process.exit(2)
   }
-  const r = await buildImage({ keepDownload: process.argv.includes('--keep-download'), setCurrent: !process.argv.includes('--no-current') })
+  const r = await buildImage({ keepDownload: process.argv.includes('--keep-download') })
   console.log(r.path)
 }

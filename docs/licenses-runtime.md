@@ -80,7 +80,8 @@ The image is not distributed by this repo today; it is built on the user's Mac. 
 
 ## Update and rollback
 
-The base is immutable and named by its sha256. A new build (`vmagent/build-image.sh`) produces a new file and a new
-manifest; nothing in `~/.cubicle/images/` is ever modified. Existing computers keep their overlay's backing file until
-they are recreated from a backup. `imageReferences()` in `qemu.ts` lists, per base image, the computers and backups
-that still need it, so garbage collection can delete only unreferenced images.
+The base is immutable and named by its sha256. Builds produce candidates only. Explicit validation checks the
+manifest/license scans and a synthetic browser identity on disposable VMs before promotion. The atomic current
+pointer retains a rollback image; existing overlays never change. GC defaults to a preview, counts actual overlay
+and backup chains plus current/rollback, and refuses deletion when a reference is unresolved. See
+[backend-qemu.md](backend-qemu.md#explicit-image-lifecycle) for commands, locking/recovery and browser downgrade limits.
