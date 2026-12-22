@@ -28,6 +28,35 @@ mixes your tabs with theirs.
 4. Before logging in, look first: open the site and read the page with
    `computer_page`. If you are already signed in, carry on.
 
+## Finish: call computer_finish when the task is done
+
+Computers are disposable; logins and files are not. Make the computer from a saved
+identity and project, and end it with `computer_finish`.
+
+1. `identity_list` shows the identities and projects you may use. Reuse the one
+   for the account you need. A new account: `identity_create`, or pass a new
+   name to `computer_finish`.
+2. `computer_create({ name, identity: "github-work", project: "release-notes" })`
+   starts a computer with that identity's newest saved logins (a private copy, so
+   parallel agents don't collide) and the project's files in `~/work`.
+3. Put everything that must survive in `~/work` (`~/work/downloads` is the browser's
+   download folder). Anything left in `~/Downloads` or `~/Desktop` blocks the finish.
+4. When the task is done, call `computer_finish`. It saves the identity and
+   `~/work`, checks the save, and deletes the computer. It is safe to repeat. On a
+   computer you made without an identity, pass `identity` (where its logins go)
+   and/or `project` (where `~/work` goes). Call it even if you expect a follow-up:
+   the next session makes a fresh computer from the same identity. Use
+   `computer_checkpoint` to save mid-task without ending it.
+5. If it refuses, read the reason in the answer and `computer_list` (`retire`): a person
+   is at the viewer, a job holds an execution lease (`computer_lease`), the browser
+   would not close, or files sit outside `~/work`. The computer and the last save are
+   untouched; fix it and call `computer_finish` again. Never ask the user to delete a VM.
+6. A site may sign a copied session out (rotating tokens, device binding). Log in again normally.
+
+`computer_stop` only powers off and keeps the computer; it is not a finish. The sweep
+never retires a computer for being idle alone (only after 14 days unused, with nothing pending), so do not leave the
+ending to it.
+
 ## Shared computers
 
 `computer_list` also shows shared computers, such as one with the user's own

@@ -26,6 +26,32 @@ Consistency: the VM must be stopped. QEMU holds a write lock on a running disk,
 and `cubicle backup` stops the computer first (closing every browser profile
 cleanly and syncing), then starts it again unless `--leave-stopped` is given.
 
+## Identity generations and finish
+
+Saved identity generations and project workspaces are not disk backups. They
+are encrypted bundles in `~/.cubicle/identities/<identity id>/` and
+`~/.cubicle/workspaces/<project id>/` (`<operation id>.tar.gz.age`), recorded in
+the ledger with a checksum. Decrypt one by hand like an archive
+(`op read ... | age -d -i - FILE | tar -tzf -`).
+
+When `computer_finish` fails the computer is kept and shows
+`retire: {state: "retained", reason}` in `computer_list` (`cubicle events <computer>`
+has the history). The previous generation is untouched. Fix the reason and call
+finish again; it continues. If the host died mid-finish, the next sweep resumes it:
+
+| Died after | State found | Sweep does |
+|---|---|---|
+| bundle written, ledger not committed | op `checkpointing`, an unreferenced bundle file | checkpoints again (new bundle replaces it), then deletes |
+| ledger committed, VM not deleted | op `published` | deletes the VM |
+| VM deleted, ledger not updated | op `deleting`, VM missing | marks the computer retired |
+
+An orphan bundle (no ledger row) is removed once it is older than the recovery
+window. A generation whose file is gone or altered blocks `computer_create` with
+a clear error (`cubicle identity versions <name>` lists the generations and
+which still exist); an older retained branch can be promoted by an admin from its bundle.
+Host power loss is covered by flushing the file and directory before the ledger
+commit; it has not been tested with a real power cut.
+
 ## Space
 
 Copies use APFS clones (`cp -c`): instant, and they share blocks with the

@@ -30,6 +30,7 @@ home IP, and card details need your Touch ID.
 
 - **Its own computer.** Every agent gets its own VM. Other agents can't see it or touch it.
 - **Log in once.** Browser profiles survive sleep, restarts and archive. The next session starts signed in.
+- **Disposable computers, durable logins.** `computer_create(identity, project)` starts a computer from a saved, encrypted copy of a browser identity and a project folder; `computer_finish` saves them and deletes the VM. Parallel computers each get their own copy.
 - **Reconnect, never replace.** A new session gets the same computer back. If that VM is broken, Cubicle says so instead of handing over a fresh, empty one.
 - **Share on purpose.** A shared computer, such as one with your own signed-in browser, is claimed by one agent at a time.
 
@@ -140,6 +141,8 @@ the model seeing it ([secrets](docs/secrets.md)).
 A computer sleeps after 1 hour without a tool call and boots on the next one. After 14
 days unused it is archived: its browser profiles are saved encrypted and the VM is
 deleted. Using its name restores it. Profiles also get a nightly encrypted backup.
+A computer made from an identity or project is saved and deleted by `computer_finish` when its
+task is done (see [lifecycle](docs/lifecycle.md)); idle alone never deletes one.
 Details: [lifecycle](docs/lifecycle.md), [ownership](docs/ownership.md),
 [browser profiles](docs/browser-profiles.md), [backups](docs/recovery.md),
 [macOS computers](docs/macos.md). [E2B](docs/e2b.md) cloud sandboxes still work as an
@@ -198,6 +201,10 @@ model. Persistence costs disk. Method, prompts and harness:
 | `computer_upload_file`, `computer_download_file` | move files between your Mac and the computer |
 | `computer_takeover` | a URL where you drive the same desktop yourself |
 | `computer_stop` | shut down, keeping disk and logins; the next call boots the same VM |
+| `identity_list`, `identity_create`, `identity_grant` | saved browser identities and project workspaces you may use; make one; let another agent use it |
+| `computer_checkpoint` | save this computer's identity and `~/work` as a new generation, keep the computer |
+| `computer_finish` | task done: save identity and `~/work`, verify, delete the computer. Idempotent |
+| `computer_lease` | hold or drop an execution lease so a running computation is not retired |
 
 You manage computers from the CLI: `cubicle computers`, `share`, `release`, `reassign`,
 `backup`, `restore`, `erase`. Run `bun bin/cubicle.ts` for the full list.

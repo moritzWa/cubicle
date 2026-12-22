@@ -1,6 +1,7 @@
 /** The isolation guarantees hold at the MCP surface agents actually use, not only in the service. */
 import { test, expect, afterAll } from 'bun:test'
 import { join } from 'node:path'
+import { writeFileSync } from 'node:fs'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
 import { Ledger, SHARED } from '../src/ledger'
@@ -83,4 +84,31 @@ test('a shared computer is visible to every agent; the second claimant gets busy
   expect((await call('computer_release', { agent_token: A, computer: 'personal-chromium' })).text).toBe('released personal-chromium')
   expect((await call('computer_claim', { agent_token: B, computer: 'personal-chromium' })).text).toMatch(/^claimed personal-chromium/)
   expect((await call('computer_release', { agent_token: B, computer: 'personal-chromium' })).error).toBe(false)
+})
+
+test('identities and projects are private to the agent that made them, over MCP', async () => {
+  expect((await call('identity_create', { agent_token: A, name: 'private-login' })).error).toBe(false)
+  const mine = JSON.parse((await call('identity_list', { agent_token: A })).text)
+  expect(mine.identities.map((i: any) => i.label)).toEqual(['private-login'])
+  expect(JSON.parse((await call('identity_list', { agent_token: B })).text)).toEqual({ identities: [], projects: [] })
+  const probe = await call('computer_create', { agent_token: B, name: 'b-probe', identity: 'private-login' })
+  const none = await call('computer_create', { agent_token: B, name: 'b-probe2', identity: 'no-such-identity' })
+  expect(probe.error).toBe(true)
+  expect(probe.text.replace('private-login', 'X')).toBe(none.text.replace('no-such-identity', 'X'))
+  expect((await call('identity_grant', { agent_token: B, kind: 'identity', name: 'private-login', to_agent: 'agent-b' })).error).toBe(true)
+})
+
+test('computer_finish refuses a plain computer without a destination, and computer_lease blocks it', async () => {
+  const held = await call('computer_finish', { agent_token: A, computer: 'a1' })
+  expect(held.text).toMatch(/held by the migration inventory/) // no inventory yet: fail closed
+  const c = ledger.computers().find((x) => x.name === 'a1')!
+  writeFileSync(join(home, 'migration-holds.json'), JSON.stringify({ version: 1, generated_at: new Date().toISOString(), generated_at_ms: Date.now(), holds: { [c.cua_id!]: { id: c.cua_id, uid: c.cua_uid, verdict: 'migratable', reasons: [] } } }))
+  const refused = await call('computer_finish', { agent_token: A, computer: 'a1' })
+  expect(refused.error).toBe(true)
+  expect(refused.text).toMatch(/identity/)
+  expect((await call('computer_lease', { agent_token: A, computer: 'a1', action: 'hold', seconds: 600 })).error).toBe(false)
+  const blocked = await call('computer_finish', { agent_token: A, computer: 'a1', discard: true })
+  expect(blocked.error).toBe(true)
+  expect(blocked.text).toMatch(/execution/)
+  expect((await call('computer_lease', { agent_token: A, computer: 'a1', action: 'drop' })).error).toBe(false)
 })

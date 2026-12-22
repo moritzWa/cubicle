@@ -65,6 +65,9 @@ cubicle events [computer]              audit log
 
 Lifecycle (run by the launchd sweep; see docs/lifecycle.md):
 cubicle sweep [--dry-run] [--only <regex>]        sleep idle computers, archive unused ones, nightly backups
+cubicle finish <computer> [--identity <name>] [--project <name>] [--discard]
+                                       save its identity and ~/work, then delete its VM (docs/lifecycle.md)
+cubicle identity list|create|grant|revoke|versions|prune   saved browser identities and project workspaces
 cubicle archive <computer>             save its browser profiles (encrypted), then delete its VM;
                                        using its name later restores it
 cubicle archives [computer]            saved profile archives
@@ -88,7 +91,7 @@ const flag = (f: string) => {
   const i = rest.indexOf(f)
   return i === -1 ? null : (rest[i + 1] ?? '')
 }
-const VALUE_FLAGS = new Set(['--egress', '--backend', '--name', '--owner', '--holder', '--confirm', '--as', '--file', '--value', '--note', '--rm', '--profile', '--profile-name', '--sites', '--accounts'])
+const VALUE_FLAGS = new Set(['--egress', '--backend', '--name', '--owner', '--holder', '--confirm', '--as', '--file', '--value', '--note', '--rm', '--profile', '--profile-name', '--sites', '--accounts', '--identity', '--project'])
 const positional = rest.filter((a, i) => !a.startsWith('--') && !(i > 0 && VALUE_FLAGS.has(rest[i - 1]!)))
 const die = (msg: string): never => {
   console.error(msg)
@@ -156,7 +159,7 @@ if (cmd === 'setup') {
   process.exit(0)
 }
 
-const ADMIN_CMDS = ['agent', 'computers', 'create', 'egress', 'adopt', 'start', 'stop', 'reassign', 'share', 'release', 'erase', 'recreate', 'backup', 'backup-register', 'backups', 'restore', 'events', 'ledger', 'sweep', 'archive', 'archives', 'nightly', 'archive-verify', 'archive-space', 'sweep-install']
+const ADMIN_CMDS = ['agent', 'computers', 'create', 'egress', 'adopt', 'start', 'stop', 'reassign', 'share', 'release', 'erase', 'recreate', 'backup', 'backup-register', 'backups', 'restore', 'events', 'ledger', 'sweep', 'archive', 'archives', 'nightly', 'archive-verify', 'archive-space', 'sweep-install', 'finish', 'identity']
 const list = (s: string | null) => (s ? s.split(',').map((x) => x.trim()).filter(Boolean) : [])
 if (cmd && ADMIN_CMDS.includes(cmd)) {
   const svc = makeService()
@@ -317,6 +320,37 @@ if (cmd && ADMIN_CMDS.includes(cmd)) {
         const c = await svc.archive(ADMIN, a1 ?? die('cubicle archive <computer>'), { reason: 'manual' })
         const b = svc.latestProfileArchive(c.id)
         console.log(`archived ${c.name} (${c.id})${b ? `; profiles in ${b.path}` : '; no profiles found'}`)
+        break
+      }
+      case 'finish': {
+        const r = await svc.finish(ADMIN, a1 ?? die('cubicle finish <computer> [--identity <name>] [--project <name>] [--discard]'), {
+          identity: flag('--identity') ?? undefined, project: flag('--project') ?? undefined, discard: rest.includes('--discard'), actor: 'admin',
+        })
+        console.log(JSON.stringify(r, null, 1))
+        break
+      }
+      case 'identity': {
+        const sub = a1
+        if (sub === 'list') {
+          console.log(JSON.stringify({ identities: svc.listIdentities(ADMIN), projects: svc.listProjects(ADMIN) }, null, 1))
+        } else if (sub === 'create') {
+          const name = positional[1] ?? die('cubicle identity create <name> --owner <agent> [--project]')
+          const owner = flag('--owner') ?? die('--owner <agent> is required')
+          const s = rest.includes('--project') ? svc.createProject(ADMIN, name, { owner }) : svc.createIdentity(ADMIN, name, { owner })
+          console.log(`created ${s.label} (${s.id}), owner ${owner}`)
+        } else if (sub === 'grant' || sub === 'revoke') {
+          const name = positional[1] ?? die(`cubicle identity ${sub} <name> <agent|*> [--project]`)
+          const agent = positional[2] ?? die('which agent? (an agent id, or * for every agent)')
+          const s = sub === 'grant' ? svc.grantAccess(ADMIN, rest.includes('--project') ? 'workspace' : 'identity', name, agent) : svc.revokeAccess(ADMIN, rest.includes('--project') ? 'workspace' : 'identity', name, agent)
+          console.log(`${sub === 'grant' ? 'granted' : 'revoked'} ${s.label} ${agent}`)
+        } else if (sub === 'versions') {
+          const name = positional[1] ?? die('cubicle identity versions <name> [--project]')
+          console.log(JSON.stringify(svc.versionsOf(ADMIN, rest.includes('--project') ? 'workspace' : 'identity', name), null, 1))
+        } else if (sub === 'prune') {
+          console.log(JSON.stringify(await svc.pruneStores()))
+        } else {
+          die('cubicle identity list | create <name> --owner <agent> | grant <name> <agent|*> | revoke <name> <agent> | versions <name> | prune   (add --project for project workspaces)')
+        }
         break
       }
       case 'archives': {

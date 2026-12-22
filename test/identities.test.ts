@@ -543,7 +543,7 @@ describe('parallel branches and fencing', () => {
     const aVer = vs.find((v) => v.source_runtime === a.id)!
     expect(aVer.seq).toBeLessThan(bVer.seq)
     expect(aVer.retention_deadline).not.toBeNull()
-    expect(aVer.parent_version).toBe(w.ledger.computer(a.id)!.base_version)
+    expect(aVer.parent_version).toBe(w.ledger.computer(a.id)!.base_version ?? null)
     // a computer made now gets the newer branch
     const c = await w.svc.create(A, 'c-box', { identity: 'x' })
     expect(cookieNames(join(w.home(c), COOKIES))).toEqual(['base', 'only-b'])

@@ -59,6 +59,60 @@ an adopted path, new MCP processes, browser restart, lifecycle sleep and VM
 stop/start. It creates and erases only its own cubicle-test-* VM and uses no
 real accounts, passwords or saved credentials.
 
+## Identities: logins that outlive the computer
+
+A computer made the plain way keeps its logins on its own disk (above). An
+**identity** is a saved, versioned copy of a computer's browser state that any
+authorized agent's new computer can start from, so a disposable computer can
+be finished (deleted) without losing the login.
+
+```text
+computer_create(name, identity: "work-login", project: "report")
+   -> a fresh VM, the newest generation of the identity restored into a private profile
+      directory BEFORE Chromium starts, ~/work restored from the project
+   ... work, log in, download into ~/work ...
+computer_finish()                      # saves a new generation, deletes the VM
+```
+
+- **Generations.** Each checkpoint (`computer_checkpoint`, `computer_finish`, the
+  sweep before sleep) is an immutable generation: an age-encrypted tar of the
+  complete Chromium user-data directories (Local State, cookies, Local Storage,
+  IndexedDB, Service Worker registrations and their CacheStorage/ScriptCache),
+  with its sha256, the Chromium version and the source computer in the ledger.
+  Only rebuildable caches are left out. The ledger, JSON export, logs and
+  manifests never hold cookie or storage contents.
+- **Parallel computers, no turn-taking.** Every computer made from an identity
+  gets a private copy of the newest generation; Chromium cannot share a live
+  profile directory and none is shared. Each computer is its own *branch*. When
+  branches checkpoint, the one with the newer host-assigned checkpoint sequence
+  (taken when its browser went quiet, not when its upload ended) becomes the
+  default; a delayed older upload is kept as a branch and never replaces it.
+  Older branches are kept for a recovery window (7 days) and then discarded,
+  except the default and the base of any running computer. A login that exists
+  only on a discarded branch is lost; that is the accepted policy.
+- **Sites can still sign a copy out.** Some sites rotate refresh tokens (a
+  second use of one revokes both), bind a session to a device, or limit
+  concurrent sessions. Cubicle does not try to defeat that: log in again
+  normally. A site that tolerates copies shows no difference (see the
+  concurrent-copy experiment in docs/identities-experiments.md).
+- **Compatibility.** A generation opens on the same or a newer Chromium major
+  version; an older one is refused with the reason, the half-made computer is
+  deleted, and nothing opens an empty profile in its place. A missing or
+  checksum-mismatched generation is an error, never a blank start.
+- **Access.** Identities and projects are private to the agent that made
+  them. The owner lets others use one with `identity_grant` (or the admin with
+  `cubicle identity grant <name> <agent|*>`). One you were not granted answers
+  exactly like one that does not exist. Projects (`~/work`) are separate
+  grants: another project's files never reach your computer.
+- **~/work** is the project workspace in the guest. `computer_create` points
+  Chromium's default download folder at `~/work/downloads`
+  (`~/.config/user-dirs.dirs`); put outputs and scripts in `~/work/output` and
+  `~/work/scripts`. Files in `~/Downloads` or `~/Desktop` block finish until moved.
+  A project workspace is saved and restored like an identity (encrypted,
+  checksummed, newest checkpoint wins, 7 day recovery window).
+- A plain computer joins this scheme when asked: `computer_finish(identity: "name")`
+  creates the identity from its profiles and saves them.
+
 ## Pinned Chromium
 
 Provisioning reads the installed version (the Cua Linux image ships Chromium

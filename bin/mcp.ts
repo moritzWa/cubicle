@@ -109,6 +109,9 @@ server.registerTool(
       JSON.stringify(
         svc.list(who).map((c) => {
           const row: Record<string, unknown> = { id: c.id, name: c.name, state: c.state, last_used_at: c.last_used_at, profiles: c.profiles }
+          if (c.identity_id) row.identity = svc.ledger.identity(c.identity_id)?.label
+          if (c.project_id) row.project = svc.ledger.project(c.project_id)?.label
+          if (c.retire_state && c.retire_state !== 'active') row.retire = { state: c.retire_state, reason: c.retire_reason }
           if (c.owner !== SHARED) return row
           const cl = svc.claimOf(c)
           row.shared = true
@@ -165,11 +168,104 @@ server.registerTool(
     title: 'Create a computer',
     description:
       'Create a NEW computer (a local Linux VM with Chromium) owned by you; you need nobody\'s permission. Takes a few minutes. Only call this when you really want another computer: an existing one that is stopped is started automatically by any other tool, and one that is unavailable is reported, not replaced.',
-    inputSchema: { agent_token: identity.agent_token, name: z.string().describe('A short name, unique among your computers') },
+    inputSchema: {
+      agent_token: identity.agent_token,
+      name: z.string().describe('A short name, unique among your computers'),
+      identity: z
+        .string()
+        .optional()
+        .describe('Start from a saved browser identity (see identity_list): the computer gets a private copy of its newest saved logins. Parallel computers each get their own copy. Never opens an empty profile in its place.'),
+      project: z
+        .string()
+        .optional()
+        .describe('Project name: its saved files are restored into ~/work, and ~/work is saved with the project when you finish. Made on first use.'),
+    },
   },
   safe(async (a) => {
-    const c = await svc.create(caller(a), a.name)
-    return text(`created ${c.name} (${c.id}) on ${c.cua_id}`)
+    const c = await svc.create(caller(a), a.name, { identity: a.identity, project: a.project })
+    const from = [a.identity ? `identity ${a.identity}` : '', a.project ? `project ${a.project}` : ''].filter(Boolean).join(', ')
+    return text(`created ${c.name} (${c.id}) on ${c.cua_id}${from ? `, started from ${from}` : ''}. Files that must outlive it go in ~/work. When the task is done call computer_finish.`)
+  }),
+)
+
+server.registerTool(
+  'identity_list',
+  {
+    title: 'List my identities and projects',
+    description:
+      'Saved browser identities (logins and site state) and project workspaces you may use: label, newest generation, the sites/accounts labelled on their profiles. Use one with computer_create (identity, project). Others\' identities are never shown.',
+    inputSchema: { agent_token: identity.agent_token },
+  },
+  safe(async (a) => text(JSON.stringify({ identities: svc.listIdentities(caller(a)), projects: svc.listProjects(caller(a)) }, null, 1))),
+)
+
+server.registerTool(
+  'identity_create',
+  {
+    title: 'Create an identity',
+    description:
+      'Make a new, empty saved identity you own, to log into sites from a computer and then keep with computer_finish or computer_checkpoint (identity: <name>). Use identity_list first: reuse an existing one for the same account.',
+    inputSchema: { agent_token: identity.agent_token, name: z.string() },
+  },
+  safe(async (a) => {
+    const i = svc.createIdentity(caller(a), a.name)
+    return text(`created identity ${i.label} (${i.id}); it has no saved state yet`)
+  }),
+)
+
+server.registerTool(
+  'identity_grant',
+  {
+    title: 'Let another agent use an identity or project',
+    description: 'As its owner, let another agent (its id from the user or from a handoff) use your identity or project. Routine access never needs the user to step in.',
+    inputSchema: { agent_token: identity.agent_token, kind: z.enum(['identity', 'project']), name: z.string(), to_agent: z.string() },
+  },
+  safe(async (a) => {
+    const s = svc.grantAccess(caller(a), a.kind === 'project' ? 'workspace' : 'identity', a.name, a.to_agent)
+    return text(`${a.to_agent} may now use ${a.kind} ${s.label}`)
+  }),
+)
+
+server.registerTool(
+  'computer_checkpoint',
+  {
+    title: 'Save the identity and project files now',
+    description:
+      'Save this computer\'s browser logins/site state (its identity) and ~/work (its project) as a new generation, without ending the computer. Closes the browser first and checks it exited; the next browser tool opens it again. Pass identity and/or project the first time on a computer made without them.',
+    inputSchema: { ...identity, identity: z.string().optional(), project: z.string().optional() },
+  },
+  safe(async (a) => text(JSON.stringify(await svc.checkpoint(caller(a), a.computer, { identity: a.identity, project: a.project }), null, 1))),
+)
+
+server.registerTool(
+  'computer_finish',
+  {
+    title: 'Finish: save and retire the computer',
+    description:
+      'Call this when the task is done. Saves the browser identity and ~/work, checks the save, then deletes the computer (its disk is freed). Safe to repeat. Refuses, and keeps everything, if a person is at the viewer, an execution lease is held, files sit outside ~/work (Downloads, Desktop), the browser will not close, or the computer is shared, adopted or held. A computer made with computer_create(identity/project) knows where its state goes; for a plain one pass identity (where its logins go) and/or project (where ~/work goes), or discard:true when nothing signed in and nothing matters. computer_stop is different: it only powers off and keeps the computer.',
+    inputSchema: { ...identity, identity: z.string().optional(), project: z.string().optional(), discard: z.boolean().optional() },
+  },
+  safe(async (a) => {
+    const r = await svc.finish(caller(a), a.computer ?? '', { identity: a.identity, project: a.project, discard: a.discard })
+    return text(JSON.stringify(r, null, 1))
+  }),
+)
+
+server.registerTool(
+  'computer_lease',
+  {
+    title: 'Keep a computer from being retired',
+    description:
+      'Hold (action hold) or give back (drop) an execution lease on this computer while a computation must keep running in it (a long job, a download). computer_finish and the expiry sweep refuse to retire it until the lease is dropped or ends. Default 1 hour, renew by calling again.',
+    inputSchema: { ...identity, action: z.enum(['hold', 'drop']), seconds: z.number().min(60).max(86_400).optional(), note: z.string().optional() },
+  },
+  safe(async (a) => {
+    if (a.action === 'drop') {
+      svc.dropActivity(caller(a), a.computer, 'execution')
+      return text('execution lease dropped')
+    }
+    const l = svc.holdActivity(caller(a), a.computer, 'execution', a.seconds ?? 3600, a.note)
+    return text(`execution lease until ${new Date(l.expires_at).toISOString()}`)
   }),
 )
 
@@ -421,7 +517,13 @@ server.registerTool(
       'Get a URL where the user can see and control the computer themselves - for logins, MFA, CAPTCHAs, or anything you should not do unattended. Tell the user what to do there, then wait.',
     inputSchema: { ...identity, reason: z.string() },
   },
-  safe(async (a) => on(a, async (vm) => text(`Ask the user to open ${await vm.t.viewerUrl()}\nReason: ${a.reason}`))),
+  safe(async (a) =>
+    on(a, async (vm, c) => {
+      // A person at the viewer must not have the computer retired under them; the lease lapses after 30 minutes unless renewed.
+      svc.ledger.holdActivity({ computer_id: c.id, kind: 'takeover', holder: actorName(caller(a)), note: a.reason.slice(0, 120), ttlMs: 30 * 60_000 })
+      return text(`Ask the user to open ${await vm.t.viewerUrl()}\nReason: ${a.reason}`)
+    }),
+  ),
 )
 
 const shutdown = () => {
