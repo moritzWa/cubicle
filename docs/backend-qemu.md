@@ -146,11 +146,13 @@ receives into a file; the file is read over SSH):
 
 | | QEMU backend (this) | Cua backend (`cubicle-test-cmp-*`) |
 |---|---|---|
-| Create, cold, to desktop ready | 13.6-14.0 s (13.4 s to SSH; desktop answers at once) | 7.9 s (Cua hands out a pre-warmed VM; its `--wait desktop`) |
-| Stop | 0.7 s (graceful ACPI power-off) | not timed |
-| Warm start (stop, start, until usable) | 13.3 s | 13.6 s |
+| Create, cold, to desktop ready | 13.6-17.7 s over four runs depending on how busy the Mac was (SSH and desktop answer together) | 7.9 s (Cua hands out a pre-warmed VM; its `--wait desktop`) |
+| Stop | 0.7-1.6 s (graceful ACPI power-off; the console shows `reboot: Power down`) | not timed |
+| Warm start (stop, start, until usable) | 13.3-15.6 s | 13.6 s |
+| Restore from a backup, to usable | 17.5 s | not measured |
 | Allocated disk after create | 17.9 MB for the VM directory (overlay 15.7 MB) | 5.4 MB |
-| After a warm start | grows with use | 43 MB |
+| After use | 433 MB after `apt-get update`, a Chromium profile, a 300 KB file and a stop/start | 43 MB after a stop/start only |
+| APFS-clone backup of the stopped VM | 1.33 GB logical (base + overlay), 1.32 GB allocated for the copy (clone); the clone shares blocks with the originals | |
 | Base image | 848 MB, one file, hashed | 760-820 MB per golden disk, several |
 
 Where the 13 s go (console timestamps and `systemd-analyze`): ~5 s in UEFI firmware before the boot manager, ~1 s
