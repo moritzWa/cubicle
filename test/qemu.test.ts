@@ -69,7 +69,7 @@ describe('lifecycle on a fake qemu', () => {
   test('qemu gets only a loopback SSH forward, no VNC port, no unix cua path', () => {
     const argv = JSON.parse(readFileSync(join(q.vmDirOf(name), 'fake-qemu.argv'), 'utf8').trim().split('\n')[0]!) as string[]
     const net = argv[argv.indexOf('-netdev') + 1]!
-    expect(net).toMatch(/^user,id=net0,hostfwd=tcp:127\.0\.0\.1:\d+-:22$/)
+    expect(net).toMatch(/^user,id=net0,restrict=on,hostfwd=tcp:127\.0\.0\.1:\d+-:22,guestfwd=tcp:10\.0\.2\.100:1080-cmd:\S*bun\S* \S*qemu-gateway\.ts$/)
     expect(argv.join(' ')).not.toMatch(/5901|vnc|0\.0\.0\.0|\.cua/)
     expect(argv).toContain('-daemonize')
     expect(argv).toContain('-display')

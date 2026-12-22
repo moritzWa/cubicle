@@ -3,7 +3,7 @@
 import { loadEnv } from '../src/env'
 import { listValues, removeValue, setValue } from '../src/stash'
 import { setupComputer } from '../src/computer'
-import { checkEnv, checkEgress, formatChecks } from '../src/preflight'
+import { checkEnv, checkEgress, checkBackends, formatChecks } from '../src/preflight'
 import { egressMode, forgetEgress, runTunnel, stopTunnel, type SandboxState } from '../src/egress'
 import { makeService } from '../src/setup'
 import { ADMIN, issueToken, sessionFromEnv } from '../src/identity'
@@ -29,6 +29,7 @@ ________________|_|________________
 
 const usage = `${LOGO}
 cubicle doctor [computer]              check the setup, and the IP each running computer's browser appears from
+cubicle backend [qemu|cua-qemu|...]    which backend new computers get; with a name, set it (doctor shows what still needs Cua)
 cubicle skill install [--dir <path>]   install the cubicle-accounts skill for Claude Code, OpenCode and Codex
 cubicle inventory [--json|--md] [--no-write]      read-only: is each Cua VM and ledger row safe to migrate, and who
                                        uses it? Verdicts protected/busy/migratable/unresolved; writes only the
@@ -101,12 +102,28 @@ const die = (msg: string): never => {
 if (cmd === 'doctor') {
   const checks = await checkEnv()
   console.log(formatChecks(checks))
+  console.log(formatChecks(checkBackends(makeService())))
   if (!rest.includes('--no-egress')) {
     const eg = await checkEgress(makeService(), rest.find((a) => !a.startsWith('--')))
     console.log(formatChecks(eg))
     checks.push(...eg)
   }
   process.exit(checks.some((c) => !c.ok && !c.optional) ? 1 : 0)
+}
+
+if (cmd === 'backend') {
+  // cubicle backend           which backend new computers get, and where that was set
+  // cubicle backend <name>    set it in config.json (CUBICLE_BACKEND still wins); existing computers are not touched
+  const { defaultBackend, setDefaultBackend, configPath, BACKENDS } = await import('../src/config')
+  try {
+    if (positional[0]) setDefaultBackend(positional[0])
+    const b = defaultBackend()
+    console.log(`new computers get backend ${b.name} (${b.source === 'env' ? 'CUBICLE_BACKEND' : b.source === 'config' ? configPath() : 'built-in default'})${process.env.CUBICLE_BACKEND && positional[0] ? '; CUBICLE_BACKEND overrides what was just written' : ''}`)
+    console.log(`choices: ${BACKENDS.filter((x) => x !== 'fake').join(', ')}. Existing computers keep their own backend. See: cubicle doctor`)
+  } catch (e: any) {
+    die(e.message)
+  }
+  process.exit(0)
 }
 
 if (cmd === 'inventory') {

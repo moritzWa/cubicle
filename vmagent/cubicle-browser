@@ -17,7 +17,7 @@
 #   cubicle-browser path <profile>
 #   cubicle-browser dump <profile> <url>    headless --dump-dom on the profile (checks only; profile must be closed)
 set -u
-VERSION=8
+VERSION=9
 ROOT="${CUBICLE_PROFILES:-$HOME/.cubicle/profiles}"
 CHROMIUM="${CUBICLE_CHROMIUM:-/usr/bin/chromium}"
 PINNED_FILE=/etc/cubicle/chromium-version
@@ -100,8 +100,17 @@ clear_stale_lock() {
   fi
 }
 
+# A computer whose only way out is a gateway (the QEMU backend, /etc/cubicle/proxy) browses through it,
+# with no direct fallback; names are resolved by the gateway, so this guest does no DNS lookups.
+proxy_flags() {
+  local p
+  p=$(cat "${CUBICLE_PROXY_FILE:-/etc/cubicle/proxy}" 2>/dev/null) || return 0
+  [ -n "$p" ] || return 0
+  echo --proxy-server="${p/socks5h:/socks5:}" --force-webrtc-ip-handling-policy=disable_non_proxied_udp
+}
+
 flags() {
-  echo --user-data-dir="$1" --password-store=basic --no-first-run --no-default-browser-check \
+  echo $(proxy_flags) --user-data-dir="$1" --password-store=basic --no-first-run --no-default-browser-check \
     --force-renderer-accessibility --disable-session-crashed-bubble --hide-crash-restore-bubble
 }
 

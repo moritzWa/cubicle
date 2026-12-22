@@ -9,6 +9,7 @@
  * through the tunnel.
  */
 import net from 'node:net'
+import type { Duplex } from 'node:stream'
 import { lookup as dnsLookup } from 'node:dns/promises'
 
 const v4 = (ip: string) => ip.split('.').map(Number) as [number, number, number, number]
@@ -101,6 +102,8 @@ export function parseRequest(b: Uint8Array): SocksRequest | null {
 export const REPLY = { ok: 0, general: 1, notAllowed: 2, netUnreachable: 3, hostUnreachable: 4, refused: 5, cmdUnsupported: 7, atypUnsupported: 8 } as const
 const reply = (code: number) => Buffer.from([5, code, 0, 1, 0, 0, 0, 0, 0, 0])
 
+const CONNECT_TIMEOUT_MS = 6000
+
 export type SocksOpts = {
   host?: string
   port?: number
@@ -113,12 +116,15 @@ export type SocksOpts = {
 
 const defaultLookup = async (host: string) => (await dnsLookup(host, { all: true, verbatim: true })).map((a) => a.address)
 
-export async function startSocks(opts: SocksOpts = {}) {
+/** What the per-client handler needs from a connection: a socket, or the two ends of a process's stdio joined into one Duplex. */
+export type SocksClient = Duplex
+
+/** Serve one SOCKS5 client on any duplex stream (a TCP socket, or a process's stdio under QEMU's guestfwd). */
+export function serveSocks(client: SocksClient, opts: SocksOpts = {}) {
   const allow = opts.allow ?? isPublicAddress
   const lookup = opts.lookup ?? defaultLookup
   const log = opts.log ?? (() => {})
-
-  const server = net.createServer((client) => {
+  {
     let buf = Buffer.alloc(0)
     let stage: 'greet' | 'request' | 'busy' = 'greet'
     client.on('error', () => client.destroy())
@@ -158,31 +164,44 @@ export async function startSocks(opts: SocksOpts = {}) {
         log(`resolve failed ${req.host}`)
         return client.end(reply(REPLY.hostUnreachable))
       }
-      const target = addrs.find((a) => allow(a))
-      if (!target) {
+      // Every allowed address, IPv4 first, until one connects: a name often has AAAA records this Mac cannot reach.
+      const targets = addrs.filter((a) => allow(a)).sort((a, b) => Number(net.isIPv6(a)) - Number(net.isIPv6(b)))
+      if (!targets.length) {
         log(`refused ${req.host}:${req.port} (${addrs.join(',') || 'no address'}): not a public internet address`)
         return client.end(reply(REPLY.notAllowed))
       }
-      const up = net.connect({ host: target, port: req.port })
-      up.setNoDelay(true)
-      let connected = false
-      up.once('connect', () => {
-        connected = true
-        client.write(reply(REPLY.ok))
-        if (rest.length) up.write(rest)
-        client.pipe(up)
-        up.pipe(client)
-        client.resume()
-      })
-      up.once('error', (e: any) => {
-        if (!connected && client.writable) client.end(reply(e?.code === 'ECONNREFUSED' ? REPLY.refused : REPLY.hostUnreachable))
-        else client.destroy()
-      })
+      let up: net.Socket | null = null
+      let lastErr: any = null
+      for (const target of targets) {
+        if (client.destroyed) return
+        const s = await new Promise<net.Socket | null>((res) => {
+          const c = net.connect({ host: target, port: req.port })
+          c.setNoDelay(true)
+          const timer = setTimeout(() => (lastErr = Object.assign(new Error('timeout'), { code: 'ETIMEDOUT' }), c.destroy(), res(null)), CONNECT_TIMEOUT_MS)
+          c.once('connect', () => (clearTimeout(timer), res(c)))
+          c.once('error', (e) => (clearTimeout(timer), (lastErr = e), res(null)))
+        })
+        if (s) {
+          up = s
+          break
+        }
+      }
+      if (!up) return client.end(reply(lastErr?.code === 'ECONNREFUSED' ? REPLY.refused : REPLY.hostUnreachable))
+      up.on('error', () => client.destroy())
+      client.write(reply(REPLY.ok))
+      if (rest.length) up.write(rest)
+      client.pipe(up)
+      up.pipe(client)
+      client.resume()
       client.once('close', () => up.destroy())
       up.once('close', () => client.destroy())
     }
     client.on('data', onData)
-  })
+  }
+}
+
+export async function startSocks(opts: SocksOpts = {}) {
+  const server = net.createServer((client) => serveSocks(client, opts))
   await new Promise<void>((res, rej) => {
     server.once('error', rej)
     server.listen(opts.port ?? 0, opts.host ?? '127.0.0.1', () => res())

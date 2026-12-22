@@ -1,5 +1,6 @@
 /** Wire the service to the ledger and the configured backends. */
 import { Ledger } from './ledger'
+import { defaultBackend } from './config'
 import { Cubicle } from './service'
 import { CuaBackend, cuaPrefix } from './backend/cua'
 import { E2bBackend } from './backend/e2b'
@@ -19,5 +20,5 @@ export function makeService(ledger = new Ledger()) {
   const backends: Record<string, Backend> = { 'cua-qemu': new CuaBackend(), 'cua-lume': new LumeBackend(), 'lume-direct': new LumeDirectBackend(), e2b: new E2bBackend() }
   backends.qemu = new QemuBackend() // direct QEMU/HVF, no Cua; opt-in with CUBICLE_BACKEND=qemu (docs/backend-qemu.md)
   if (process.env.CUBICLE_BACKEND === 'fake') backends.fake = new FakeBackend()
-  return new Cubicle(ledger, backends, { defaultBackend: process.env.CUBICLE_BACKEND ?? 'cua-qemu', prefix: cuaPrefix() })
+  return new Cubicle(ledger, backends, { defaultBackend: defaultBackend().name, prefix: cuaPrefix() })
 }

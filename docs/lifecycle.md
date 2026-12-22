@@ -38,8 +38,8 @@ active -> draining -> checkpointing -> ready-to-retire -> deleting -> retired
 - **Refused before anything changes:** the computer is shared or adopted, a
   macOS or cloud computer, its VM is not named `cubicle-*`, the migration hold
   list (`~/.cubicle/migration-holds.json`, `cubicle inventory`) holds, stale or
-  does not list it, a person is at the viewer (`computer_takeover` records a
-  30 minute lease), or an execution lease is held (`computer_lease`).
+  does not list it, a person is at the viewer (`computer_takeover` records a lease
+  that lasts as long as the URL, 30 minutes by default; `computer_takeover_end` lifts it), or an execution lease is held (`computer_lease`).
 - **draining:** in-flight calls finish, new calls on that computer are refused.
 - **checkpointing:** the browsers of the computer are closed through the
   launcher and verified gone (a browser that had to be killed fails the

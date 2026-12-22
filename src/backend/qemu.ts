@@ -27,6 +27,7 @@ import { installAgents, provisionCua } from './provision-cua'
 import { backupQemuDisk, restoreQemuDisk } from '../backup'
 import { admitArgv, lowerPriority, vmPids, type Admit } from '../bouncer'
 import { cubicleHome } from '../paths'
+import { installNetworkPolicy, netdevArg, netModeFor, type NetMode } from './qemu-net'
 
 export const qemuPrefix = () => process.env.CUBICLE_QEMU_PREFIX ?? 'cubicle-'
 export const vmsRoot = () => process.env.CUBICLE_QEMU_VMS ?? `${cubicleHome()}/vms`
@@ -114,6 +115,8 @@ export type VmRecord = {
   ssh_port: number | null
   pid: number | null
   started_at: string | null
+  /** Guest network: 'restricted' (default; absent means restricted) or 'open' (image builds only). See qemu-net.ts. */
+  net?: NetMode
   /** Timing of the last boot, for measurements. */
   boot?: { launch_ms: number; ssh_ms: number; desktop_ms: number | null; total_ms: number }
 }
@@ -383,7 +386,7 @@ export type QemuOpts = {
   installAgents?: (t: Transport) => Promise<unknown>
 }
 
-export type CreateOpts = { base?: BaseImage; diskGb?: number; memoryMb?: number; desktop?: boolean; provision?: boolean }
+export type CreateOpts = { base?: BaseImage; diskGb?: number; memoryMb?: number; desktop?: boolean; provision?: boolean; network?: NetMode }
 
 const firmware = () => {
   const c = [process.env.CUBICLE_QEMU_FIRMWARE, '/opt/homebrew/share/qemu/edk2-aarch64-code.fd', '/usr/local/share/qemu/edk2-aarch64-code.fd'].filter(Boolean) as string[]
@@ -437,6 +440,7 @@ export class QemuBackend implements Backend {
         base: { path: base.path, sha256: base.sha256 },
         memory_mb: co.memoryMb ?? MEMORY_MB(), cpus: CPUS(), disk_gb: co.diskGb ?? DISK_GB(),
         ssh_port: null, pid: null, started_at: null,
+        ...(co.network === 'open' ? { net: 'open' as const } : {}),
       }
       chmodSync(dir, 0o700)
       const keygen = (f: string, c: string) => run([SSH_KEYGEN(), '-q', '-t', 'ed25519', '-N', '', '-C', c, '-f', join(dir, f)])
@@ -455,6 +459,7 @@ export class QemuBackend implements Backend {
       writeRecord(rec)
       const t = await this.boot(name, { desktop: co.desktop !== false, secs: 300 })
       if (co.provision !== false) await (this.opts.provision ?? provisionCua)(t)
+      if (co.provision !== false && !this.opts.provision && (await installNetworkPolicy(t))) this.closeSsh(name)
       return {
         handle: name, uid: readRecord(name)!.uid, image: `sha256:${base.sha256}`, diskPaths: [dir],
         events: [{ action: 'boot_timing', detail: JSON.stringify(readRecord(name)!.boot) }],
@@ -514,7 +519,7 @@ export class QemuBackend implements Backend {
       '-device', 'virtio-blk-pci,drive=disk0,bootindex=1',
       '-drive', `file=${join(d, 'seed.iso')},if=none,id=cidata,format=raw,readonly=on`,
       '-device', 'virtio-blk-pci,drive=cidata',
-      '-netdev', `user,id=net0,hostfwd=tcp:127.0.0.1:${sshPort}-:22`,
+      '-netdev', netdevArg(sshPort, netModeFor(rec.net)),
       '-device', 'virtio-net-pci,netdev=net0,romfile=',
       '-device', 'virtio-rng-pci',
       '-display', 'none', '-monitor', 'none', '-parallel', 'none',
@@ -657,6 +662,7 @@ export class QemuBackend implements Backend {
     const name = bare(handle)
     const t = new QemuTransport(name)
     await (this.opts.installAgents ?? installAgents)(t)
+    if (!this.opts.installAgents && (await installNetworkPolicy(t))) this.closeSsh(name)
     return t
   }
 

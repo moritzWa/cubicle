@@ -71,6 +71,19 @@ test('hostnames are resolved on the Mac side and traffic flows', async () => {
   await srv.stop()
 })
 
+test('a name with an address this Mac cannot reach falls through to the next one (IPv6 first, IPv4 works)', async () => {
+  const srv = await startSocks({ allow: () => true, lookup: async () => ['::1', '127.0.0.1'] })
+  const { code, s } = await socks(srv.port, domainReq('dual-stack.test', echoPort))
+  expect(code).toBe(REPLY.ok)
+  s.destroy()
+  const dead = net.createServer()
+  await new Promise<void>((r) => dead.listen(0, '127.0.0.1', () => r()))
+  const deadPort = (dead.address() as net.AddressInfo).port
+  await new Promise<void>((r) => dead.close(() => r()))
+  expect((await socks(srv.port, domainReq('nothing-listens.test', deadPort))).code).toBe(REPLY.refused)
+  await srv.stop()
+})
+
 test("a page cannot reach the Mac's own services or the home network through the tunnel", async () => {
   const srv = await startSocks({ lookup: async () => ['127.0.0.1'] })
   expect((await socks(srv.port, [5, 1, 0, 1, 127, 0, 0, 1, echoPort >> 8, echoPort & 255])).code).toBe(REPLY.notAllowed)

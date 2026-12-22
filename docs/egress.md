@@ -6,8 +6,14 @@ challenged: sites also look at behavior and browser fingerprints.
 
 ## Local computers
 
-Local Cua QEMU VMs use user-mode NAT on your Mac. Their traffic leaves through
+Local Cua QEMU VMs (`cua-qemu`) use user-mode NAT on your Mac. Their traffic leaves through
 the Mac's connection, so sites already see your home IP. Nothing to configure.
+
+Computers on the direct `qemu` backend have no NAT route at all (the guest cannot reach your
+Mac or LAN). Their only way out is a SOCKS gateway on your Mac, so sites see your home IP
+the same way, and there is no `direct` mode: `cubicle egress` does not apply to them. Chromium,
+`curl`, `wget` and `apt` use the gateway; programs that ignore proxy settings, and anything that is
+not TCP (ping, raw UDP, QUIC), cannot get out. Details: [backend-qemu](backend-qemu.md#guest-network).
 
 Verified on Dec 15, 2026 from a fresh local Cubicle VM:
 `curl https://api.ipify.org`, `curl https://ipv4.icanhazip.com` and headless

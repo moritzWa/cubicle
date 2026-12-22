@@ -68,6 +68,11 @@ locked vault comes back as `needs_human` rather than hanging. Details: [secrets]
 
 - **On your Mac (default).** Each computer is a QEMU VM. Its traffic leaves through your
   Mac, so sites see your normal home IP instead of a datacenter one. No account, no bill.
+  Two ways to run that VM, chosen with `cubicle backend` (or `CUBICLE_BACKEND`):
+  `cua-qemu` (default today) uses the Cua CLI and Cua Spaces; `qemu` runs QEMU/HVF directly with
+  no Cua software at all, an image Cubicle builds, SSH and a noVNC viewer, and a guest that cannot
+  reach your Mac or LAN ([how](docs/backend-qemu.md)). `cubicle doctor` shows which backend each
+  computer uses and what still needs Cua. New computers stay on `cua-qemu` until you switch.
 - **In the cloud (optional).** `CUBICLE_BACKEND=e2b` runs the same tools on an
   [E2B](docs/e2b.md) desktop sandbox, so their work doesn't run on your Mac. Their browser
   traffic goes out through your Mac by default (an outbound tunnel the Mac opens), so
@@ -128,7 +133,7 @@ bun bin/cubicle.ts skill install          # or copy skills/cubicle-accounts into
   | Chromium profiles  |  | Chromium profiles  |  | claimed one at a time |
   +--------------------+  +--------------------+  +-----------------------+
         ^
-        |  computer_takeover: the same desktop in the Cua viewer
+        |  computer_takeover: the same desktop (noVNC on 127.0.0.1 for the qemu backend, the Cua viewer for cua-qemu)
   your browser
 ```
 
@@ -199,7 +204,7 @@ model. Persistence costs disk. Method, prompts and harness:
 | `computer_paste` | type a secret into the focused field without the model seeing it; cards need your Touch ID |
 | `computer_stash_list` | names of locally stashed values, never the values |
 | `computer_upload_file`, `computer_download_file` | move files between your Mac and the computer |
-| `computer_takeover` | a URL where you drive the same desktop yourself |
+| `computer_takeover`, `computer_takeover_end` | a short-lived URL (30 minutes by default) where you drive the same desktop yourself; it is revocable, ends with the computer, and keeps the computer from being retired while open |
 | `computer_stop` | shut down, keeping disk and logins; the next call boots the same VM |
 | `identity_list`, `identity_create`, `identity_grant` | saved browser identities and project workspaces you may use; make one; let another agent use it |
 | `computer_checkpoint` | save this computer's identity and `~/work` as a new generation, keep the computer |
@@ -221,7 +226,7 @@ the designed-but-unbuilt parts.
 bin/mcp.ts                the MCP server
 bin/cubicle.ts            computers, ownership, backups, lifecycle, doctor, stash
 src/service.ts            ownership, per-computer locks, reconnect-never-replace
-src/backend/              local Cua QEMU (default), Lume macOS, E2B, and a fake for tests
+src/backend/              local Cua QEMU (default), direct QEMU (qemu, no Cua), Lume macOS, E2B, and a fake for tests
 src/lifecycle.ts          sleep, archive, nightly backups
 vmagent/                  runs inside the computer: accessibility reader, cubicle-browser
 evals/                    benchmarks and the comparison against raw Cua Spaces

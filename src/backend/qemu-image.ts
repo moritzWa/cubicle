@@ -86,7 +86,7 @@ export async function buildImage(o: { keepDownload?: boolean; setCurrent?: boole
   let out = ''
   try {
     log(`booting ${name} from ${UBUNTU.file}`)
-    await backend.create(name, { base: { path: dl.img, sha256: dl.sha, size: statSync(dl.img).size }, diskGb: 10, desktop: false, provision: false })
+    await backend.create(name, { base: { path: dl.img, sha256: dl.sha, size: statSync(dl.img).size }, diskGb: 10, desktop: false, provision: false, network: 'open' })
     const t = await backend.connect(name).catch(async () => {
       const { QemuTransport } = await import('./qemu')
       return new QemuTransport(name)
