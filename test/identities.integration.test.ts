@@ -34,10 +34,9 @@ if (REAL) {
 }
 
 const { Ledger } = await import('../src/ledger')
-const { Cubicle } = await import('../src/service')
+const { Cubicle, holdCheckFor } = await import('../src/service')
 const { CuaBackend } = await import('../src/backend/cua')
 const { issueToken, callerFromToken } = await import('../src/identity')
-const { holdFor } = await import('../src/holds')
 
 const cua = (args: string[]) => {
   const r = Bun.spawnSync(['cua', ...args], { stdout: 'pipe', stderr: 'pipe' })
@@ -73,7 +72,7 @@ const mkSvc = () =>
     defaultBackend: 'cua-qemu',
     prefix,
     lockOpts: { ttlMs: 8000 },
-    holdCheck: (c) => holdFor(c.cua_id ?? c.name, { uid: c.cua_uid, file: holdsFile }),
+    holdCheck: holdCheckFor(holdsFile),
   })
 const svc = REAL ? mkSvc() : (undefined as any)
 
@@ -314,7 +313,7 @@ describe.skipIf(!REAL)('real VMs: identity checkout, finish, concurrent copies, 
     await Promise.all([svc.checkpoint(A, b.id), svc.checkpoint(A, c.id)])
     const idn = ledger.identity(ledger.computer(b.id)!.identity_id!)!
     const versions = ledger.versions('identity', idn.id)
-    result(`(b) generations after two parallel checkpoints: ${versions.map((v) => `g${v.generation}@seq${v.seq}${v.id === idn.default_version ? '*' : ''}`).join(' ')} (* default)`)
+    result(`(b) generations after two parallel checkpoints: ${versions.map((v: any) => `g${v.generation}@seq${v.seq}${v.id === idn.default_version ? '*' : ''}`).join(' ')} (* default)`)
     expect(versions.length).toBe(3)
     await svc.finish(A, b.id)
     await svc.finish(A, c.id)

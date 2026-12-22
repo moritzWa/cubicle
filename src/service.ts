@@ -100,6 +100,15 @@ export type ServiceOpts = {
 
 export const DAY_MS = 86_400_000
 
+/**
+ * The default migration hold check. A computer made from an identity or project
+ * (not adopted, not shared), or any computer this Cubicle made itself, is ephemeral: the snapshot inventory cannot list a VM
+ * made after it, so an unlisted one is not held. A listed one, a stale file or a
+ * changed VM identity still hold (src/holds.ts).
+ */
+export const holdCheckFor = (file?: string) => (c: Computer): HoldDecision =>
+  holdFor(c.cua_id ?? c.name, { uid: c.cua_uid, file, ephemeral: !c.adopted && c.owner !== SHARED && !!(c.disposable || c.identity_id || c.project_id) })
+
 /** Chromium profiles open in the same or a newer major version, never an older one. Returns why not, or null. */
 export function incompatible(saved: string | null | undefined, runtime: string | null | undefined): string | null {
   const major = (v?: string | null) => Number(v?.match(/^(\d+)\./)?.[1] ?? NaN)
@@ -304,7 +313,7 @@ export class Cubicle {
     const row = this.ledger.insertComputer({
       id, name, owner, backend: kind, cua_id: null, cua_uid: null, state: 'creating',
       image: null, chromium_version: null, profiles: [], disk_paths: [],
-      identity_id: idn?.id ?? null, base_version: ver?.id ?? null, project_id: proj?.id ?? null,
+      identity_id: idn?.id ?? null, base_version: ver?.id ?? null, project_id: proj?.id ?? null, disposable: true,
     })
     const branch = idn ? this.ledger.createBranch({ identity_id: idn.id, base_version: ver?.id ?? null, runtime_id: id, agent_id: owner }) : null
     if (branch) this.ledger.updateComputer(id, { branch_id: branch.id })
@@ -616,7 +625,7 @@ export class Cubicle {
   }
 
   private holdDecision(c: Computer): HoldDecision {
-    return (this.opts.holdCheck ?? ((x) => holdFor(x.cua_id ?? x.name, { uid: x.cua_uid })))(c)
+    return (this.opts.holdCheck ?? holdCheckFor())(c)
   }
 
   /** Refuse a held, stale or unlisted VM (src/holds.ts fails closed). */

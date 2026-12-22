@@ -63,6 +63,8 @@ export type Computer = {
   /** Retirement progress: see RetireState. Undefined or 'active' for every computer that is not being finished. */
   retire_state?: RetireState
   retire_reason?: string | null
+  /** Made by a Cubicle that could save and retire it (computer_create since identities): the migration hold list does not need to know it. */
+  disposable?: boolean
 }
 
 /** active -> draining -> checkpointing -> ready-to-retire -> deleting -> retired; retained = needs recovery, with a named reason. */
@@ -364,6 +366,7 @@ const rowToComputer = (r: any): Computer => ({
   profiles: JSON.parse(r.profiles),
   disk_paths: JSON.parse(r.disk_paths),
   adopted: !!r.adopted,
+  disposable: !!r.disposable,
 })
 
 export class Ledger {
@@ -405,6 +408,7 @@ export class Ledger {
         ['project_id', 'TEXT'],
         ['retire_state', "TEXT NOT NULL DEFAULT 'active'"],
         ['retire_reason', 'TEXT'],
+        ['disposable', 'INTEGER NOT NULL DEFAULT 0'],
       ] as const)
         if (!cols.includes(col)) this.db.exec(`ALTER TABLE computers ADD COLUMN ${col} ${ddl}`)
       const leaseCols = (this.db.query('PRAGMA table_info(leases)').all() as any[]).map((c) => c.name)
@@ -485,13 +489,13 @@ export class Ledger {
       const full: Computer = { ...c, adopted: !!c.adopted, created_at: c.created_at ?? now(), last_used_at: null }
       this.db
         .query(
-          `INSERT INTO computers (id, name, owner, backend, cua_id, cua_uid, state, created_at, last_used_at, image, chromium_version, profiles, disk_paths, adopted, identity_id, branch_id, base_version, project_id)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          `INSERT INTO computers (id, name, owner, backend, cua_id, cua_uid, state, created_at, last_used_at, image, chromium_version, profiles, disk_paths, adopted, identity_id, branch_id, base_version, project_id, disposable)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           full.id, full.name, full.owner, full.backend, full.cua_id, full.cua_uid, full.state, full.created_at,
           full.last_used_at, full.image, full.chromium_version, JSON.stringify(full.profiles), JSON.stringify(full.disk_paths),
-          full.adopted ? 1 : 0, full.identity_id ?? null, full.branch_id ?? null, full.base_version ?? null, full.project_id ?? null,
+          full.adopted ? 1 : 0, full.identity_id ?? null, full.branch_id ?? null, full.base_version ?? null, full.project_id ?? null, full.disposable ? 1 : 0,
         )
       this.logLocked(full.adopted ? 'admin' : c.owner, c.id, full.adopted ? 'adopted' : 'created', full.adopted ? `${c.name} <- ${c.cua_id}` : c.name)
       return full
@@ -504,7 +508,7 @@ export class Ledger {
     const sets = keys.map((k) => `${k} = ?`).join(', ')
     const vals = keys.map((k) => {
       const v = (patch as any)[k]
-      if (k === 'adopted') return v ? 1 : 0
+      if (k === 'adopted' || k === 'disposable') return v ? 1 : 0
       return k === 'profiles' || k === 'disk_paths' ? JSON.stringify(v) : v
     })
     this.write(() => this.db.query(`UPDATE computers SET ${sets} WHERE id = ?`).run(...vals, id))

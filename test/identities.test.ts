@@ -300,15 +300,22 @@ describe('finish preconditions and failures', () => {
     await expect(foreign.svc.finish(fA, fc.id, { identity: 'x' })).rejects.toThrow(/not named cubicle-/)
   })
 
-  test('the real hold list refuses an unlisted VM and allows one listed as migratable (fail closed)', async () => {
+  test('the real hold list: an old unlisted VM is held, a listed busy one is held, a disposable unlisted one passes', async () => {
     const file = join(root, 'holds.json')
     process.env.CUBICLE_HOLDS_FILE = file
     const w = world({ holdCheck: undefined })
     const A = w.agent('a')
     const a = await signIn(w, A, 'a-box', ['sess'])
+    // a computer from before this Cubicle could retire things is not "disposable": unlisted means held
+    w.ledger.updateComputer(a.id, { disposable: false })
     await expect(w.svc.finish(A, a.id, { identity: 'x' })).rejects.toThrow(/held by the migration inventory/)
+    // one this Cubicle made itself is not held just for being newer than the snapshot...
+    w.ledger.updateComputer(a.id, { disposable: true })
     const name = a.cua_id!
-    writeFileSync(file, JSON.stringify({ version: 1, generated_at: new Date().toISOString(), generated_at_ms: Date.now(), holds: { [name]: { id: name, uid: a.cua_uid, verdict: 'migratable', reasons: [] } } }))
+    // ...but a listed entry is obeyed
+    writeFileSync(file, JSON.stringify({ version: 1, generated_at: new Date().toISOString(), generated_at_ms: Date.now(), holds: { [name]: { id: name, uid: a.cua_uid, verdict: 'busy', reasons: ['a session uses it'] } } }))
+    await expect(w.svc.finish(A, a.id, { identity: 'x' })).rejects.toThrow(/busy/)
+    writeFileSync(file, JSON.stringify({ version: 1, generated_at: new Date().toISOString(), generated_at_ms: Date.now(), holds: {} }))
     expect((await w.svc.finish(A, a.id, { identity: 'x' })).state).toBe('retired')
     delete process.env.CUBICLE_HOLDS_FILE
   })

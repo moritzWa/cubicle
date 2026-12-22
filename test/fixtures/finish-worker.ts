@@ -3,10 +3,9 @@
  * Used only by test/identities.integration.test.ts: CUBICLE_HOME, CUBICLE_CUA_PREFIX and the age key env come from the test.
  */
 import { Ledger } from '../../src/ledger'
-import { Cubicle } from '../../src/service'
+import { Cubicle, holdCheckFor } from '../../src/service'
 import { CuaBackend } from '../../src/backend/cua'
 import { ADMIN } from '../../src/identity'
-import { holdFor } from '../../src/holds'
 
 const [computer, killAt] = process.argv.slice(2)
 if (!computer) throw new Error('usage: finish-worker <computer id> [kill point]')
@@ -15,7 +14,7 @@ const svc = new Cubicle(ledger, { 'cua-qemu': new CuaBackend() }, {
   defaultBackend: 'cua-qemu',
   prefix: process.env.CUBICLE_CUA_PREFIX,
   lockOpts: { ttlMs: Number(process.env.CUBICLE_TEST_LEASE_MS ?? 8000) },
-  holdCheck: (c) => holdFor(c.cua_id ?? c.name, { uid: c.cua_uid, file: process.env.CUBICLE_HOLDS_FILE }),
+  holdCheck: holdCheckFor(process.env.CUBICLE_HOLDS_FILE),
   fault: (point) => {
     if (point === killAt) process.kill(process.pid, 'SIGKILL')
   },

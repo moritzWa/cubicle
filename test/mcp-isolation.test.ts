@@ -1,7 +1,6 @@
 /** The isolation guarantees hold at the MCP surface agents actually use, not only in the service. */
 import { test, expect, afterAll } from 'bun:test'
 import { join } from 'node:path'
-import { writeFileSync } from 'node:fs'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
 import { Ledger, SHARED } from '../src/ledger'
@@ -99,10 +98,11 @@ test('identities and projects are private to the agent that made them, over MCP'
 })
 
 test('computer_finish refuses a plain computer without a destination, and computer_lease blocks it', async () => {
-  const held = await call('computer_finish', { agent_token: A, computer: 'a1' })
-  expect(held.text).toMatch(/held by the migration inventory/) // no inventory yet: fail closed
   const c = ledger.computers().find((x) => x.name === 'a1')!
-  writeFileSync(join(home, 'migration-holds.json'), JSON.stringify({ version: 1, generated_at: new Date().toISOString(), generated_at_ms: Date.now(), holds: { [c.cua_id!]: { id: c.cua_id, uid: c.cua_uid, verdict: 'migratable', reasons: [] } } }))
+  ledger.updateComputer(c.id, { disposable: false }) // as a computer from before identities: unlisted means held
+  const held = await call('computer_finish', { agent_token: A, computer: 'a1' })
+  expect(held.text).toMatch(/held by the migration inventory/)
+  ledger.updateComputer(c.id, { disposable: true })
   const refused = await call('computer_finish', { agent_token: A, computer: 'a1' })
   expect(refused.error).toBe(true)
   expect(refused.text).toMatch(/identity/)
