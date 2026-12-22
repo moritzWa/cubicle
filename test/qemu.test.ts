@@ -147,7 +147,7 @@ describe('takeover viewer proxy', () => {
     expect(url.hostname).toBe('127.0.0.1')
     const token = url.pathname.split('/')[2]!
     expect(token.length).toBeGreaterThanOrEqual(22)
-    expect(url.searchParams.get('path')).toBe(`v/${token}/websockify`)
+    expect(url.searchParams.get('path')).toBe('websockify')
     const base = `http://127.0.0.1:${url.port}`
     expect((await fetch(`${base}/v/${token}/vnc.html`)).status).toBe(200)
     expect(await (await fetch(`${base}/v/${token}/`)).text()).toContain('novnc')

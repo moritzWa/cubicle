@@ -9,7 +9,7 @@
  *       efivars.qcow2  UEFI variables
  *       seed.iso       cloud-init NoCloud seed (user key, host key, hostname)
  *       id_ed25519     SSH client key, host_ed25519: the guest host key we pinned
- *       qmp.sock       QEMU machine protocol: status, powerdown, quit
+ *       (QMP and SSH-control sockets live in /tmp/cubicle-run-<uid>/, a short private path; see runDir)
  *       qemu.pid       pid of the daemonized QEMU (it is its own session leader)
  *
  * Network is QEMU user-mode NAT. The only host port is an SSH forward bound to
@@ -19,7 +19,7 @@
  * key and -F /dev/null. File contents and shell commands travel on stdin, never
  * on a command line.
  */
-import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync, chmodSync, realpathSync } from 'node:fs'
+import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync, chmodSync, realpathSync } from 'node:fs'
 import { join, resolve, sep } from 'node:path'
 import { randomBytes } from 'node:crypto'
 import type { Backend, BackendStatus, BackupResult, Created, Inspected, Transport, VmOpts } from './types'
@@ -115,10 +115,25 @@ export type VmRecord = {
   pid: number | null
   started_at: string | null
   /** Timing of the last boot, for measurements. */
-  boot?: { ssh_ms: number; desktop_ms: number | null; total_ms: number }
+  boot?: { launch_ms: number; ssh_ms: number; desktop_ms: number | null; total_ms: number }
 }
 
 export const vmDirOf = (name: string) => join(vmsRoot(), name)
+
+/**
+ * Unix socket paths are limited to 103 bytes, so the QMP and SSH-control sockets live in a short,
+ * private runtime directory instead of the VM directory: /tmp/cubicle-run-<uid>/<12 hex of sha256(name)>.<kind>.
+ */
+export function runDir() {
+  const dir = process.env.CUBICLE_QEMU_RUN ?? `/tmp/cubicle-run-${process.getuid?.() ?? 0}`
+  mkdirSync(dir, { recursive: true, mode: 0o700 })
+  const st = lstatSync(dir)
+  if (!st.isDirectory() || st.uid !== (process.getuid?.() ?? st.uid) || (st.mode & 0o077) !== 0) throw new Error(`${dir} must be a private directory owned by you`)
+  return dir
+}
+const sockId = (name: string) => new Bun.CryptoHasher('sha256').update(name).digest('hex').slice(0, 12)
+export const qmpSock = (name: string) => join(runDir(), `${sockId(name)}.qmp`)
+export const ctlSock = (name: string) => join(runDir(), `${sockId(name)}.ssh`)
 const recFile = (name: string) => join(vmDirOf(name), 'vm.json')
 
 export function readRecord(name: string): VmRecord | null {
@@ -261,7 +276,7 @@ function sshBase(name: string, port: number): string[] {
     '-o', 'IdentitiesOnly=yes', '-o', 'BatchMode=yes', '-o', 'PasswordAuthentication=no',
     '-o', 'StrictHostKeyChecking=yes', '-o', `UserKnownHostsFile=${join(d, 'known_hosts')}`, '-o', `HostKeyAlias=${name}`,
     '-o', 'HostKeyAlgorithms=ssh-ed25519', '-o', 'ConnectTimeout=5', '-o', 'ServerAliveInterval=15', '-o', 'LogLevel=ERROR',
-    '-o', 'ControlMaster=auto', '-o', `ControlPath=${join(d, 'c.sock')}`, '-o', 'ControlPersist=30',
+    '-o', 'ControlMaster=auto', '-o', `ControlPath=${ctlSock(name)}`, '-o', 'ControlPersist=30',
     '-p', String(port), `${GUEST_USER}@127.0.0.1`,
   ]
 }
@@ -319,6 +334,19 @@ export class QemuTransport implements Transport {
     const [out, code] = await Promise.all([new Response(p.stdout).bytes(), p.exited])
     clearTimeout(timer)
     if (code !== 0 || out.length < 8 || out[0] !== 0x89 || out[1] !== 0x50) throw new Error(`screenshot failed (exit ${code}, ${out.length} bytes)`)
+    return out
+  }
+
+  /** Put text on the guest clipboard. Xtigervnc's vncconfig pushes it to a connected viewer. The text travels on stdin. */
+  async setClipboard(text: string) {
+    const p = Bun.spawn([...this.args(), 'DISPLAY=:1 xclip -selection clipboard -i >/dev/null 2>&1'], { stdin: new Blob([new TextEncoder().encode(text)]), stdout: 'pipe', stderr: 'pipe' })
+    if ((await p.exited) !== 0) throw new Error('setting the guest clipboard failed')
+  }
+
+  async getClipboard() {
+    const p = Bun.spawn([...this.args(), 'DISPLAY=:1 xclip -selection clipboard -o 2>/dev/null'], { stdin: 'ignore', stdout: 'pipe', stderr: 'pipe' })
+    const out = await new Response(p.stdout).text()
+    await p.exited
     return out
   }
 
@@ -482,11 +510,11 @@ export class QemuBackend implements Backend {
       '-drive', `file=${join(d, 'seed.iso')},if=none,id=cidata,format=raw,readonly=on`,
       '-device', 'virtio-blk-pci,drive=cidata',
       '-netdev', `user,id=net0,hostfwd=tcp:127.0.0.1:${sshPort}-:22`,
-      '-device', 'virtio-net-pci,netdev=net0',
+      '-device', 'virtio-net-pci,netdev=net0,romfile=',
       '-device', 'virtio-rng-pci',
       '-display', 'none', '-monitor', 'none', '-parallel', 'none',
       '-serial', `file:${join(d, 'console.log')}`,
-      '-qmp', `unix:${join(d, 'qmp.sock')},server=on,wait=off`,
+      '-qmp', `unix:${qmpSock(rec.name)},server=on,wait=off`,
       '-pidfile', join(d, 'qemu.pid'),
       '-daemonize',
     ]
@@ -498,7 +526,7 @@ export class QemuBackend implements Backend {
     const rec = readRecord(name)
     if (!rec) throw new Error(`${name} has no record`)
     if (isQemuFor(rec.pid, name)) throw new Error(`${name} is already running`)
-    rmSync(join(dir, 'qmp.sock'), { force: true })
+    rmSync(qmpSock(name), { force: true })
     rmSync(join(dir, 'qemu.pid'), { force: true })
     const t0 = Date.now()
     let lastErr = ''
@@ -517,6 +545,7 @@ export class QemuBackend implements Backend {
       break
     }
     if (!readRecord(name)?.pid) throw new Error(`qemu could not bind a host port for ${name}: ${lastErr}`)
+    const launchMs = Date.now() - t0
     this.yieldCpu(name)
 
     const t = new QemuTransport(name)
@@ -542,7 +571,7 @@ export class QemuBackend implements Backend {
       throw new Error(`${name} booted but ${why} within ${BOOT_TIMEOUT_MS() / 1000}s; console: ${join(dir, 'console.log')}`)
     }
     const cur = readRecord(name)!
-    writeRecord({ ...cur, boot: { ssh_ms: sshMs, desktop_ms: desktopMs, total_ms: Date.now() - t0 } })
+    writeRecord({ ...cur, boot: { launch_ms: launchMs, ssh_ms: sshMs, desktop_ms: desktopMs, total_ms: Date.now() - t0 } })
     return t
   }
 
@@ -552,7 +581,7 @@ export class QemuBackend implements Backend {
     if (!rec) return existsSync(vmDirOf(name)) ? { status: 'unreachable', detail: `${vmDirOf(name)} has no readable vm.json` } : { status: 'missing' }
     if (!isQemuFor(rec.pid, name)) return { status: 'stopped', uid: rec.uid }
     try {
-      const [s] = await qmp(join(vmDirOf(name), 'qmp.sock'), [{ execute: 'query-status' }], 5000)
+      const [s] = await qmp(qmpSock(name), [{ execute: 'query-status' }], 5000)
       return s.status === 'running' || s.status === 'paused' ? { status: 'running', uid: rec.uid } : { status: 'stopped', uid: rec.uid }
     } catch (e: any) {
       return { status: 'unreachable', detail: `qemu pid ${rec.pid} is alive but QMP failed: ${e.message}` }
@@ -575,7 +604,7 @@ export class QemuBackend implements Backend {
     if (isQemuFor(rec.pid, name)) {
       await new QemuTransport(name).sh('cubicle-browser stop-all >/dev/null 2>&1; sync', 60_000).catch(() => {})
       try {
-        await qmp(join(vmDirOf(name), 'qmp.sock'), [{ execute: 'system_powerdown' }])
+        await qmp(qmpSock(name), [{ execute: 'system_powerdown' }])
       } catch {}
       if (!(await this.waitGone(name, 90_000))) await this.kill(name)
     }
@@ -596,8 +625,8 @@ export class QemuBackend implements Backend {
   private closeSsh(name: string) {
     const d = vmDirOf(name)
     const port = readRecord(name)?.ssh_port
-    if (port && existsSync(join(d, 'c.sock'))) Bun.spawnSync([...sshBase(name, port).slice(0, -1), '-O', 'exit', `${GUEST_USER}@127.0.0.1`], { stdout: 'ignore', stderr: 'ignore' })
-    rmSync(join(d, 'c.sock'), { force: true })
+    if (port && existsSync(ctlSock(name))) Bun.spawnSync([...sshBase(name, port).slice(0, -1), '-O', 'exit', `${GUEST_USER}@127.0.0.1`], { stdout: 'ignore', stderr: 'ignore' })
+    rmSync(ctlSock(name), { force: true })
   }
 
   /** Immediate: QMP quit (flushes the disk), then the process group. Not a clean shutdown. */
@@ -606,7 +635,7 @@ export class QemuBackend implements Backend {
     const pid = readRecord(name)?.pid ?? (existsSync(join(d, 'qemu.pid')) ? Number(readFileSync(join(d, 'qemu.pid'), 'utf8')) : null)
     if (!pid || !isQemuFor(pid, name)) return
     try {
-      await qmp(join(d, 'qmp.sock'), [{ execute: 'quit' }], 3000)
+      await qmp(qmpSock(name), [{ execute: 'quit' }], 3000)
     } catch {}
     if (await this.waitGone(name, 5000)) return
     try {
@@ -635,6 +664,7 @@ export class QemuBackend implements Backend {
     this.closeSsh(name)
     const { closeViewer } = await import('./qemu-viewer')
     closeViewer(name)
+    rmSync(qmpSock(name), { force: true })
     rmSync(dir, { recursive: true, force: true })
   }
 

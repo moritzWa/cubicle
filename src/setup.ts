@@ -6,6 +6,7 @@ import { E2bBackend } from './backend/e2b'
 import { LumeBackend } from './backend/lume'
 import { LumeDirectBackend } from './backend/lume-direct'
 import { FakeBackend } from './backend/fake'
+import { QemuBackend } from './backend/qemu'
 import type { Backend } from './backend/types'
 
 /**
@@ -14,6 +15,7 @@ import type { Backend } from './backend/types'
  */
 export function makeService(ledger = new Ledger()) {
   const backends: Record<string, Backend> = { 'cua-qemu': new CuaBackend(), 'cua-lume': new LumeBackend(), 'lume-direct': new LumeDirectBackend(), e2b: new E2bBackend() }
+  backends.qemu = new QemuBackend() // direct QEMU/HVF, no Cua; opt-in with CUBICLE_BACKEND=qemu (docs/backend-qemu.md)
   if (process.env.CUBICLE_BACKEND === 'fake') backends.fake = new FakeBackend()
   return new Cubicle(ledger, backends, { defaultBackend: process.env.CUBICLE_BACKEND ?? 'cua-qemu', prefix: cuaPrefix() })
 }

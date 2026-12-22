@@ -17,7 +17,7 @@ if (a.includes('-daemonize') && !process.env.FAKE_QEMU_CHILD) {
   process.exit(0)
 }
 
-appendFileSync(join(dirname(sock), 'fake-qemu.argv'), JSON.stringify(a) + '\n')
+appendFileSync(join(dirname(pidfile), 'fake-qemu.argv'), JSON.stringify(a) + '\n')
 rmSync(sock, { force: true })
 const bye = () => {
   rmSync(sock, { force: true })

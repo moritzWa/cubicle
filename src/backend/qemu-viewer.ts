@@ -43,7 +43,7 @@ export async function ensureNoVnc(): Promise<string> {
   if (sha !== NOVNC.sha256) throw new Error(`noVNC ${NOVNC.version} tarball has sha256 ${sha}, expected ${NOVNC.sha256}`)
   const tmp = `${dir}.tmp-${randomBytes(3).toString('hex')}`
   mkdirSync(tmp, { recursive: true })
-  const r = Bun.spawnSync(['tar', '-xz', '--strip-components', '1', '-C', tmp, '--exclude', '*/tests', '--exclude', '*/docs', '--exclude', '*/po', '--exclude', '*/snap'], { stdin: bytes, stdout: 'pipe', stderr: 'pipe' })
+  const r = Bun.spawnSync(['tar', '-xz', '--strip-components', '1', '-C', tmp, '--exclude', '*/tests', '--exclude', '*/po', '--exclude', '*/snap'], { stdin: bytes, stdout: 'pipe', stderr: 'pipe' })
   if (!r.success) {
     rmSync(tmp, { recursive: true, force: true })
     throw new Error(`tar failed: ${r.stderr.toString()}`)
@@ -181,7 +181,7 @@ export async function viewerFor(t: QemuTransport): Promise<string> {
   const token = randomBytes(16).toString('base64url')
   const now = Date.now()
   grants.set(token, { name: t.id, transport: t, issued: now, last: now, tunnels: new Set() })
-  const q = new URLSearchParams({ autoconnect: '1', resize: 'remote', reconnect: '1', reconnect_delay: '1000', path: `v/${token}/websockify` })
+  const q = new URLSearchParams({ autoconnect: '1', resize: 'remote', reconnect: '1', reconnect_delay: '1000', path: 'websockify' })
   return `http://127.0.0.1:${srv.port}/v/${token}/vnc.html?${q}`
 }
 

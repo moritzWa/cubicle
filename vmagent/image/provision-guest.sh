@@ -47,6 +47,8 @@ apt-get install -y --no-install-recommends \
   fonts-dejavu-core fonts-liberation xdg-utils psmisc \
   chromium chromium-common
 apt-mark hold chromium chromium-common >/dev/null
+# Ubuntu 24.04 blocks unprivileged user namespaces, which Chromium's sandbox needs; keep the sandbox on and lift the restriction.
+echo 'kernel.apparmor_restrict_unprivileged_userns = 0' > /etc/sysctl.d/60-cubicle-userns.conf
 
 # the desktop user
 id cua >/dev/null 2>&1 || useradd -m -s /bin/bash cua
@@ -119,7 +121,7 @@ for f in sorted(glob.glob('/usr/share/doc/*/copyright')):
     if pat.search(txt): bad.append(pkg)
 json.dump({'licenses': lic, 'fsl_pattern_matches': bad}, open('/tmp/manifest/licenses.json', 'w'), indent=1)
 EOF
-{ dpkg -l | awk '{print $2}' | grep -iE 'cua|spacesd|lume' || true; find / -xdev \( -iname '*spacesd*' -o -iname 'cua-*' -o -name '.cua' \) 2>/dev/null | grep -v '^/proc' || true; } > /tmp/manifest/cua-scan.txt
+{ dpkg-query -W -f='${Package}\n' | grep -E '^(cua|cua-.*|.*spacesd.*|lume|lume-.*)$' || true; find / -xdev -not -path '/tmp/*' -not -path '/proc/*' \( -iname '*spacesd*' -o -name 'cua-*' -o -name '.cua' \) 2>/dev/null || true; } > /tmp/manifest/cua-scan.txt
 
 # slim down
 apt-get clean
