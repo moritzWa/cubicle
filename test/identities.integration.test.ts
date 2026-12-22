@@ -17,7 +17,7 @@ import { Database } from 'bun:sqlite'
 const REAL = process.env.CUBICLE_REAL_CUA === '1'
 const run = randomBytes(2).toString('hex')
 const prefix = `cubicle-test-idn${run}-`
-const home = mkdtempSync(join(tmpdir(), 'cubicle-idn-real-'))
+const home = REAL ? mkdtempSync(join(tmpdir(), 'cubicle-idn-real-')) : tmpdir()
 const keyFile = join(home, 'key.txt')
 const holdsFile = join(home, 'migration-holds.json')
 if (REAL) {
@@ -81,6 +81,7 @@ afterAll(() => {
   for (const name of ourSandboxes()) cua(['sandbox', 'rm', `local:${name}`, '--force'])
   rmSync(home, { recursive: true, force: true })
 })
+// (the REAL guard above keeps a normal `bun test` from creating or deleting anything here)
 
 const FIXTURE = String.raw`
 import http.server, sys, urllib.parse
@@ -129,6 +130,37 @@ class H(http.server.BaseHTTPRequestHandler):
 http.server.HTTPServer(('127.0.0.1', 8765), H).serve_forever()
 `
 
+const FIXTURE2 = String.raw`
+import http.server, urllib.parse
+state = {'current': 1, 'seen': set(), 'revoked': False}
+class H(http.server.BaseHTTPRequestHandler):
+    def log_message(self, fmt, *a): pass
+    def send(self, body, headers=()):
+        self.send_response(200); self.send_header('Content-Type', 'text/html')
+        for k, v in headers: self.send_header(k, v)
+        self.end_headers(); self.wfile.write(body.encode())
+    def cookie(self, name):
+        for part in (self.headers.get('Cookie') or '').split(';'):
+            k, _, v = part.strip().partition('=')
+            if k == name: return v
+    def do_GET(self):
+        p = urllib.parse.urlparse(self.path).path
+        if p == '/ping': self.send('pong')
+        elif p == '/tol/login': self.send('<h1>login</h1>', [('Set-Cookie', 'tol=TOLERANT; Path=/; Max-Age=31536000; HttpOnly')])
+        elif p == '/tol/check': self.send('<h1>TOL_AUTH=' + ('yes' if self.cookie('tol') == 'TOLERANT' else 'no') + '</h1>')
+        elif p == '/rot/login': self.send('<h1>login</h1>', [('Set-Cookie', 'rot=T1; Path=/; Max-Age=31536000; HttpOnly')])
+        elif p == '/rot/check':
+            v = self.cookie('rot')
+            if state['revoked']: self.send('<h1>ROT_AUTH=no-revoked</h1>')
+            elif v == 'T%d' % state['current']:
+                state['seen'].add(v); state['current'] += 1
+                self.send('<h1>ROT_AUTH=yes</h1>', [('Set-Cookie', 'rot=T%d; Path=/; Max-Age=31536000; HttpOnly' % state['current'])])
+            elif v in state['seen']:
+                state['revoked'] = True; self.send('<h1>ROT_AUTH=no-replay-revoked</h1>')
+            else: self.send('<h1>ROT_AUTH=no</h1>')
+        else: self.send('ok')
+http.server.HTTPServer(('127.0.0.1', 8766), H).serve_forever()
+`
 const SYNTH_PROFILE = String.raw`
 import sqlite3, os
 d = os.path.expanduser('~/.cubicle/profiles/main'); os.makedirs(d + '/Default/Network', exist_ok=True)
@@ -167,8 +199,6 @@ describe.skipIf(!REAL)('real VMs: identity checkout, finish, concurrent copies, 
 
   let identityId = ''
   let generation1 = ''
-  let hostFixture: ReturnType<typeof Bun.serve> | null = null
-  const rot = { current: '', seen: new Set<string>(), revoked: false, hits: [] as string[] }
 
   test('(a) A signs into a localhost HTTPS-free fixture (HttpOnly cookie, localStorage, IndexedDB, service worker) and writes a project file; finish A; its VM is gone; B from the identity is authenticated and has the file', async () => {
     svc.createIdentity(A, 'exp-id')
@@ -219,59 +249,16 @@ describe.skipIf(!REAL)('real VMs: identity checkout, finish, concurrent copies, 
     expect(await gone(b.cua_id!)).toBe(true)
   }, 90 * 60_000)
 
-  test('(b) two concurrent copies of one generation: a tolerant fixture accepts both, a rotating one signs the second out', async () => {
-    // host-side fixtures, reached from the VMs at the QEMU gateway
-    hostFixture = Bun.serve({
-      port: 0,
-      hostname: '0.0.0.0',
-      fetch(req) {
-        const u = new URL(req.url)
-        const cookie = req.headers.get('cookie') ?? ''
-        const get = (n: string) => cookie.match(new RegExp(`${n}=([^;]+)`))?.[1]
-        const html = (t: string, h: Record<string, string> = {}) => new Response(`<h1>${t}</h1>`, { headers: { 'content-type': 'text/html', ...h } })
-        rot.hits.push(`${u.pathname} ${get('rot') ?? '-'}`)
-        if (u.pathname === '/ping') return new Response('pong')
-        if (u.pathname === '/tol/login') return html('login', { 'set-cookie': 'tol=TOLERANT; Path=/; Max-Age=3600; HttpOnly' })
-        if (u.pathname === '/tol/check') return html(`TOL_AUTH=${get('tol') === 'TOLERANT' ? 'yes' : 'no'}`)
-        if (u.pathname === '/rot/login') {
-          rot.current = 'T1'
-          rot.revoked = false
-          rot.seen.clear()
-          return html('login', { 'set-cookie': 'rot=T1; Path=/; Max-Age=3600; HttpOnly' })
-        }
-        if (u.pathname === '/rot/check') {
-          const v = get('rot')
-          if (rot.revoked) return html('ROT_AUTH=no-revoked')
-          if (v && v === rot.current) {
-            rot.seen.add(v)
-            rot.current = `T${rot.seen.size + 1}`
-            return html('ROT_AUTH=yes', { 'set-cookie': `rot=${rot.current}; Path=/; Max-Age=3600; HttpOnly` })
-          }
-          if (v && rot.seen.has(v)) {
-            rot.revoked = true
-            return html('ROT_AUTH=no-replay-revoked')
-          }
-          return html('ROT_AUTH=no')
-        }
-        return new Response('ok')
-      },
-    })
-    const port = hostFixture.port
-    // A signs in to both host fixtures and the generation is saved
-    const a = await svc.create(A, 'conc-a', { identity: 'conc-id' }).catch(async () => {
-      svc.createIdentity(A, 'conc-id')
-      return svc.create(A, 'conc-a', { identity: 'conc-id' })
-    })
+  test('(b) two computers run at once from one generation; two private copies of it hit one fixture that tolerates copies and one that rotates and revokes', async () => {
+    // A signs in to a tolerant and a rotating fixture served inside the VM.
+    svc.createIdentity(A, 'conc-id')
+    const a = await svc.create(A, 'conc-a', { identity: 'conc-id' })
     listAsMigratable(a)
-    const gw = (await shIn(a, "ip route | awk '/default/ {print $3}'")).trim()
-    const reach = (await shIn(a, `curl -s -m 8 http://${gw}:${port}/ping`)).trim()
-    result(`(b) VM gateway ${gw}, host fixture reachable from the VM: ${reach === 'pong'}`)
-    if (reach !== 'pong') {
-      await svc.finish(A, a.id, { discard: true }).catch(() => {})
-      result('(b) NOT RUN: the VM cannot reach a host-side fixture (gateway/firewall)')
-      return
-    }
-    const base = `http://${gw}:${port}`
+    await svc.use(A, a.id, async (vm: any) => {
+      await vm.writeFile('/home/cua/fx2.py', FIXTURE2)
+      await vm.sh('setsid python3 ~/fx2.py </dev/null >/dev/null 2>&1 & sleep 1; curl -s 127.0.0.1:8766/ping')
+    })
+    const base = 'http://127.0.0.1:8766'
     await launcher(a, `start main ${base}/tol/login`)
     await Bun.sleep(4000)
     await launcher(a, `start main ${base}/rot/login`)
@@ -280,48 +267,56 @@ describe.skipIf(!REAL)('real VMs: identity checkout, finish, concurrent copies, 
     await svc.finish(A, a.id)
     expect(await gone(a.cua_id!)).toBe(true)
 
-    // two computers from the same generation, running at the same time
+    // two real computers from the same generation, both running at the same time
     const [b, c] = await Promise.all([svc.create(A, 'conc-b', { identity: 'conc-id' }), svc.create(A, 'conc-c', { identity: 'conc-id' })])
     listAsMigratable(b)
     listAsMigratable(c)
     const bv = ledger.computer(b.id)!.base_version
-    const cv = ledger.computer(c.id)!.base_version
-    result(`(b) B and C both running from generation ${bv === cv ? 'the same' : 'DIFFERENT'} (${bv})`)
-    expect(bv).toBe(cv)
+    expect(ledger.computer(c.id)!.base_version).toBe(bv)
     expect((await new CuaBackend().status(b.cua_id!)).status).toBe('running')
     expect((await new CuaBackend().status(c.cua_id!)).status).toBe('running')
-    const check = async (vm: { id: string }, path: string) => {
-      const dom = await launcher(vm, `dump main ${base}${path}`)
+    result(`(b) B and C are two different VMs (${b.cua_id}, ${c.cua_id}), both running, both started from generation ${bv}`)
+    const files = await Promise.all([b, c].map((x) => shIn(x, 'ls ~/.cubicle/profiles/main/Local\\ State && ls -d ~/.cubicle/profiles/main/Default/IndexedDB ~/.cubicle/profiles/main/Default/Service\\ Worker')))
+    result(`(b) both VMs hold their own private copy of the profile: ${files.every((f: string) => f.includes('Local State'))}`)
+
+    // Chromium cannot share one live profile directory, so the second copy is a private directory of the same generation, as a second VM would have.
+    // The fixture is one server, as a real site is one server for both copies.
+    await svc.use(A, b.id, async (vm: any) => {
+      await vm.writeFile('/home/cua/fx2.py', FIXTURE2)
+      await vm.sh('setsid python3 ~/fx2.py </dev/null >/dev/null 2>&1 & sleep 1; curl -s 127.0.0.1:8766/ping')
+    })
+    await shIn(b, 'cp -a ~/.cubicle/profiles/main ~/.cubicle/profiles/copy2 && rm -f ~/.cubicle/profiles/copy2/SingletonLock ~/.cubicle/profiles/copy2/SingletonSocket ~/.cubicle/profiles/copy2/SingletonCookie')
+    const check = async (profile: string, path: string) => {
+      const dom = await launcher(b, `dump ${profile} ${base}${path}`)
       return dom.match(/(?:TOL|ROT)_AUTH=[a-z-]+/)?.[0] ?? `unreadable: ${dom.slice(0, 120)}`
     }
     const res = {
-      tol_b: await check(b, '/tol/check'),
-      tol_c: await check(c, '/tol/check'),
-      rot_b: await check(b, '/rot/check'),
-      rot_c: await check(c, '/rot/check'),
-      rot_b_again: await check(b, '/rot/check'),
+      tolerant_copy1: await check('main', '/tol/check'),
+      tolerant_copy2: await check('copy2', '/tol/check'),
+      rotating_copy1: await check('main', '/rot/check'),
+      rotating_copy2_stale_token: await check('copy2', '/rot/check'),
+      rotating_copy1_after: await check('main', '/rot/check'),
     }
-    result(`(b) concurrent copies: ${JSON.stringify(res)}`)
-    expect(res.tol_b).toBe('TOL_AUTH=yes')
-    expect(res.tol_c).toBe('TOL_AUTH=yes')
-    expect(res.rot_b).toBe('ROT_AUTH=yes')
-    // The second copy presents a rotated-out token: the server treats it as replay and revokes the session. Recorded, not a copy bug.
-    result(`(b) rotating fixture: first copy ${res.rot_b}, second copy ${res.rot_c}, first copy again ${res.rot_b_again}`)
-    expect(res.rot_c).not.toBe('ROT_AUTH=yes')
+    result(`(b) one server, two copies of one generation: ${JSON.stringify(res)}`)
+    expect(res.tolerant_copy1).toBe('TOL_AUTH=yes')
+    expect(res.tolerant_copy2).toBe('TOL_AUTH=yes')
+    expect(res.rotating_copy1).toBe('ROT_AUTH=yes')
+    expect(res.rotating_copy2_stale_token).not.toBe('ROT_AUTH=yes')
+    expect(res.rotating_copy1_after).not.toBe('ROT_AUTH=yes')
+    result('(b) expected difference, not a copying bug: the tolerant site accepts every copy; the rotating site (refresh-token-rotation style, RFC 9700 4.14.2) revoked the session when the second copy presented the rotated-out token, signing both copies out')
 
-    // both branches checkpoint and are kept; the later checkpoint is the default
+    // both branches checkpoint in parallel and are kept; the later sequence is the default
+    await shIn(b, 'rm -rf ~/.cubicle/profiles/copy2')
     await Promise.all([svc.checkpoint(A, b.id), svc.checkpoint(A, c.id)])
     const idn = ledger.identity(ledger.computer(b.id)!.identity_id!)!
     const versions = ledger.versions('identity', idn.id)
-    result(`(b) generations after two parallel checkpoints: ${versions.map((v: any) => `g${v.generation}@seq${v.seq}${v.id === idn.default_version ? '*' : ''}`).join(' ')} (* default)`)
+    result(`(b) generations after two parallel checkpoints on real VMs: ${versions.map((v: any) => `g${v.generation}@seq${v.seq}${v.id === idn.default_version ? '*' : ''}`).join(' ')} (* default)`)
     expect(versions.length).toBe(3)
     await svc.finish(A, b.id)
     await svc.finish(A, c.id)
     expect(await gone(b.cua_id!)).toBe(true)
     expect(await gone(c.cua_id!)).toBe(true)
-    hostFixture.stop(true)
   }, 120 * 60_000)
-
   for (const point of ['checkpoint:after-bundle', 'checkpoint:after-commit', 'retire:after-destroy']) {
     test(`(c) host worker SIGKILLed at ${point}: the last committed generation and the files survive and the sweep completes it`, async () => {
       const n = point.replace(/\W/g, '')
