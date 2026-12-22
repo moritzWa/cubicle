@@ -30,6 +30,9 @@ ________________|_|________________
 const usage = `${LOGO}
 cubicle doctor [computer]              check the setup, and the IP each running computer's browser appears from
 cubicle skill install [--dir <path>]   install the cubicle-accounts skill for Claude Code, OpenCode and Codex
+cubicle inventory [--json|--md] [--no-write]      read-only: is each Cua VM and ledger row safe to migrate, and who
+                                       uses it? Verdicts protected/busy/migratable/unresolved; writes only the
+                                       hold list ~/.cubicle/migration-holds.json (--no-write: not even that)
 
 Agents (run by an agent in its own shell):
 cubicle agent token [--name <agent>]   this session's identity token (same one every time)
@@ -101,6 +104,16 @@ if (cmd === 'doctor') {
     checks.push(...eg)
   }
   process.exit(checks.some((c) => !c.ok && !c.optional) ? 1 : 0)
+}
+
+if (cmd === 'inventory') {
+  // Read-only: never builds the service (which opens the ledger for writing). Writes only the hold list.
+  const { buildInventory, liveSources, formatText, formatMarkdown, writeHoldFile } = await import('../src/inventory')
+  const inv = await buildInventory(liveSources())
+  const file = rest.includes('--no-write') ? null : writeHoldFile(inv)
+  console.log(rest.includes('--json') ? JSON.stringify(inv, null, 2) : rest.includes('--md') ? formatMarkdown(inv) : formatText(inv))
+  if (file) console.error(`hold list written to ${file}`)
+  process.exit(0)
 }
 
 if (cmd === 'egress-tunnel') {
