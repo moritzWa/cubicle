@@ -715,3 +715,37 @@ describe('sweep', () => {
     expect(w.fake.vms.has(a.cua_id!)).toBe(true)
   })
 })
+describe('session cookies', () => {
+  /** A guest whose policy directory answers the way a provisioned computer does. */
+  const withPolicy = (w: W, on: boolean) => {
+    const orig = w.fake.connect.bind(w.fake)
+    w.fake.connect = async (h: string) => {
+      const t = await orig(h)
+      return { ...t, sh: async (cmd: string) => (cmd.includes('RestoreOnStartup') ? (on ? 'restore-on\n' : 'restore-off\n') : t.sh(cmd)) }
+    }
+  }
+
+  test('a computer with the session-restore policy saves a generation marked as keeping session cookies', async () => {
+    const w = world()
+    withPolicy(w, true)
+    const A = w.agent('a')
+    const a = await signIn(w, A, 'a-box', ['sess'])
+    const done = await w.svc.finish(A, a.id, { identity: 'x' })
+    expect((done.saved.identity as any).session_cookies).toBeUndefined()
+    const v = w.ledger.defaultVersion('identity', w.svc.listIdentities(A)[0]!.id)!
+    expect(v.manifest.session_cookies).toBe(true)
+    expect(w.ledger.events(a.id).some((e) => e.action === 'session_cookies_not_retained')).toBe(false)
+  })
+
+  test('a computer without it says so in the result, the manifest and the audit log instead of implying they were saved', async () => {
+    const w = world()
+    withPolicy(w, false)
+    const A = w.agent('a')
+    const a = await signIn(w, A, 'a-box', ['sess'])
+    const done = await w.svc.finish(A, a.id, { identity: 'x' })
+    expect((done.saved.identity as any).session_cookies).toMatch(/not saved/)
+    const v = w.ledger.defaultVersion('identity', w.svc.listIdentities(A)[0]!.id)!
+    expect(v.manifest.session_cookies).toBe(false)
+    expect(w.ledger.events(a.id).some((e) => e.action === 'session_cookies_not_retained')).toBe(true)
+  })
+})

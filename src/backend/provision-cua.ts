@@ -31,6 +31,9 @@ export async function provisionCua(t: Transport): Promise<string> {
   const version = (await t.sh(`/usr/bin/chromium --version | awk '{print $2}'`)).trim()
   if (!/^\d+\.\d+\.\d+\.\d+$/.test(version)) throw new Error(`could not read the Chromium version: ${version}`)
   const policy = JSON.stringify({
+    // "Continue where you left off". Chromium writes session cookies (no Expires/Max-Age) to the profile only
+    // when this is set, and deletes them at the next start otherwise. Without it a saved identity loses them.
+    RestoreOnStartup: 1,
     PasswordManagerEnabled: false,
     AutofillAddressEnabled: false,
     AutofillCreditCardEnabled: false,

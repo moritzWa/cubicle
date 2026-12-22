@@ -796,7 +796,11 @@ export class Cubicle {
     const saved: Record<string, unknown> = {}
     const iv = op?.version_id ? this.ledger.version('identity', op.version_id) : null
     const wv = op?.workspace_version_id ? this.ledger.version('workspace', op.workspace_version_id) : null
-    if (iv) saved.identity = { label: this.ledger.identity(iv.subject_id)?.label, generation: iv.generation, is_default: this.ledger.identity(iv.subject_id)?.default_version === iv.id }
+    if (iv)
+      saved.identity = {
+        label: this.ledger.identity(iv.subject_id)?.label, generation: iv.generation, is_default: this.ledger.identity(iv.subject_id)?.default_version === iv.id,
+        ...(iv.manifest.session_cookies === false ? { session_cookies: 'not saved: this computer predates the session-restore policy; cookies without an expiry were not kept' } : {}),
+      }
     if (wv) saved.workspace = { label: this.ledger.project(wv.subject_id)?.label, generation: wv.generation, is_default: this.ledger.project(wv.subject_id)?.default_version === wv.id }
     return { computer: c.name, state: c.retire_state ?? 'active', reason: c.retire_reason ?? null, saved, note }
   }
@@ -947,6 +951,11 @@ export class Cubicle {
     const t = await this.ensureRunning(c)
     c = this.ledger.computer(c.id)!
     const home = t.home
+    // Session cookies reach a saved generation only if this computer's Chromium ran with RestoreOnStartup (the managed
+    // policy provisioning installs). A computer made before that cannot have kept them; say so instead of implying they were saved.
+    const sessionCookies =
+      (await t.sh(`grep -qsE '"RestoreOnStartup" *: *1' /etc/chromium/policies/managed/*.json && echo restore-on || echo restore-off`)).trim() === 'restore-on'
+    if (!sessionCookies) this.ledger.log('cubicle', c.id, 'session_cookies_not_retained', 'no RestoreOnStartup policy in this computer: cookies without an expiry were not saved')
     const dirs = await findProfiles(t, c.profiles.map((p) => p.path))
     await closeProfileBrowsers(t, [...c.profiles.map((p) => p.name), ...dirs.map((d) => d.split('/').pop()!)])
     lease.assertHeld()
@@ -992,7 +1001,7 @@ export class Cubicle {
         ? {
             identity_id: idn!.id, branch_id: c.branch_id ?? null, bundle_path: idRes.path, bytes: idRes.bytes, sha256: idRes.sha256, browser_version: c.chromium_version,
             profiles, validation: 'checksum+listed',
-            manifest: { kind: 'identity-bundle', dirs, members: idMembers, cookie_rows: idRes.cookie_rows, tar: 'strict', seq },
+            manifest: { kind: 'identity-bundle', dirs, members: idMembers, cookie_rows: idRes.cookie_rows, tar: 'strict', seq, session_cookies: sessionCookies },
           }
         : undefined,
       workspace: wsRes

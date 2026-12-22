@@ -94,3 +94,26 @@ descended from it appears). Same fixtures, same assertions, VMs named `cubicle-t
 * Two runs, 6 of 6 each: one before the guest network was restricted, one after (guests behind `restrict=on` with the gateway;
   `qemu.integration.test.ts` also passed there, 9 of 9). Two things only the qemu backend needed: the `(b)` and `(c)` waits use the QEMU registry
   instead of `cua sandbox ls`, and `cubicle-browser` now adds the gateway proxy flags (loopback fixtures bypass the proxy).
+
+## Session cookies (December 22 2026)
+
+A rollout check found a session cookie (`rollout_fixture=...; HttpOnly; Path=/; SameSite=Lax`, no
+Expires/Max-Age) missing in B while localStorage was restored.
+
+**Root cause: not the copy.** Chromium 156 does not write session cookies to the profile unless
+the browser is set to restore the last session, and it drops them at the next start. Probe on a
+real VM, same launcher and fixture, one profile per row:
+
+| profile | Cookies database after a clean stop | next start on the same VM |
+|---|---|---|
+| default policy | no row at all | `has_cookie=no` |
+| policy `RestoreOnStartup: 1` from the start | `sc_session, is_persistent=0, has_expires=0, httponly=1` | `has_cookie=yes` |
+| made without the policy, policy added before the restart | no row | `has_cookie=no` |
+
+So the cookie was never in the saved bundle: the policy has to be in place on the computer that
+sets the cookie, before its browser starts. A policy added to B alone cannot recover it.
+
+**Fix:** provisioning (`src/backend/provision-cua.ts`, used by the Cua and the direct qemu
+backends) adds `RestoreOnStartup: 1` to the managed policy. Computers made before that are not
+modified; their saves say `session_cookies: not saved` instead of implying otherwise.
+Regression test: `test/identities.integration.test.ts` (d).

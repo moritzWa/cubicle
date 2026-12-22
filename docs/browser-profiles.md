@@ -90,6 +90,20 @@ computer_finish()                      # saves a new generation, deletes the VM
   Older branches are kept for a recovery window (7 days) and then discarded,
   except the default and the base of any running computer. A login that exists
   only on a discarded branch is lost; that is the accepted policy.
+- **Session cookies.** A cookie with no Expires/Max-Age lives only until the
+  browser "closes", so by default Chromium neither writes it to the profile nor
+  keeps it at the next start (measured: no row in the Cookies database after a clean
+  stop, gone after a restart on the same VM). Cubicle computers therefore run with the
+  managed policy `RestoreOnStartup: 1` ("Continue where you left off", installed by
+  provisioning in `/etc/chromium/policies/managed/cubicle.json`). That is Chromium's own
+  restore-last-session behaviour: the browser writes session cookies and tabs when it
+  closes cleanly and restores them at the next start, here on the next computer. Nothing
+  is bypassed: a site that expires the session server-side still does, and a Chromium
+  that is killed rather than closed may still lose recent ones. The restored browser
+  also reopens the last tabs. A computer made before this policy existed has no session
+  cookies in its saved generations; `computer_finish` and `computer_checkpoint` say so
+  (`saved.identity.session_cookies`, the `session_cookies_not_retained` event). Cubicle
+  does not edit such a computer's browser settings behind its owner's back.
 - **Sites can still sign a copy out.** Some sites rotate refresh tokens (a
   second use of one revokes both), bind a session to a device, or limit
   concurrent sessions. Cubicle does not try to defeat that: log in again

@@ -210,6 +210,31 @@ class H(http.server.BaseHTTPRequestHandler):
         else: self.send('ok')
 http.server.HTTPServer(('127.0.0.1', 8766), H).serve_forever()
 `
+const SESSION_FIXTURE = String.raw`
+import http.server
+LOG = '/home/cua/session-fixture.log'
+class H(http.server.BaseHTTPRequestHandler):
+    def log_message(self, fmt, *a): pass
+    def send(self, body, headers=()):
+        self.send_response(200); self.send_header('Content-Type', 'text/html')
+        for k, v in headers: self.send_header(k, v)
+        self.end_headers(); self.wfile.write(body.encode())
+    def do_GET(self):
+        c = self.headers.get('Cookie') or ''
+        if self.path.startswith('/seed') and not self.path.startswith('/seeded'):
+            self.send("<h1>seed</h1><script>localStorage.setItem('sf_ls','present');fetch('/seeded')</script>", [
+                ('Set-Cookie', 'sf_session=synthetic-proof; HttpOnly; Path=/; SameSite=Lax'),
+                ('Set-Cookie', 'sf_durable=synthetic-durable; HttpOnly; Path=/; SameSite=Lax; Max-Age=31536000')])
+        elif self.path.startswith('/check'):
+            self.send("<h1>check</h1><script>fetch('/report?ls=' + localStorage.getItem('sf_ls') + '&session=%s&durable=%s')</script>" % (
+                'yes' if 'sf_session=synthetic-proof' in c else 'no', 'yes' if 'sf_durable=synthetic-durable' in c else 'no'))
+        elif self.path.startswith('/seeded'):
+            open(LOG, 'a').write('step=seeded\n'); self.send('ok')
+        elif self.path.startswith('/report'):
+            open(LOG, 'a').write('step=check&' + self.path.split('?', 1)[1] + '\n'); self.send('ok')
+        else: self.send('ok')
+http.server.HTTPServer(('127.0.0.1', 8765), H).serve_forever()
+`
 const SYNTH_PROFILE = String.raw`
 import sqlite3, os
 d = os.path.expanduser('~/.cubicle/profiles/main'); os.makedirs(d + '/Default/Network', exist_ok=True)
@@ -366,6 +391,65 @@ describe.skipIf(!REAL)('real VMs: identity checkout, finish, concurrent copies, 
     expect(await gone(b.cua_id!)).toBe(true)
     expect(await gone(c.cua_id!)).toBe(true)
   }, 120 * 60_000)
+  test('(d) a session cookie (no Expires/Max-Age) set in A is still sent by B after finish and checkout; without the restore policy it is not', async () => {
+    svc.createIdentity(A, 'sess-id')
+    const a = await svc.create(A, 'sess-a', { identity: 'sess-id' })
+    listAsMigratable(a)
+    const POLICY = '/etc/chromium/policies/managed/cubicle.json'
+    expect(await shIn(a, `cat ${POLICY}`)).toContain('"RestoreOnStartup":1')
+    const fixture = (c: { id: string }) =>
+      svc.use(A, c.id, async (vm: any) => {
+        await vm.writeFile('/home/cua/sf.py', SESSION_FIXTURE)
+        await vm.sh('rm -f ~/session-fixture.log; setsid python3 ~/sf.py </dev/null >/dev/null 2>&1 & sleep 1; curl -s 127.0.0.1:8765/ping')
+      })
+    const report = async (c: { id: string }, step: string) => {
+      const t0 = Date.now()
+      while (Date.now() - t0 < 90_000) {
+        const lines = (await shIn(c, 'cat ~/session-fixture.log 2>/dev/null')).split('\n').filter((l: string) => l.includes('step=' + step))
+        if (lines.length) return Object.fromEntries(new URLSearchParams(lines.at(-1)))
+        await Bun.sleep(1500)
+      }
+      throw new Error('no ' + step + ' report within 90 s')
+    }
+    await fixture(a)
+
+    // Control: the same browser, same fixture, on a profile run WITHOUT the policy. This is the root cause: Chromium
+    // does not write session cookies to disk and drops them at the next start.
+    await shIn(a, `sudo mv ${POLICY} /tmp/cubicle-policy.off`)
+    await launcher(a, 'start control http://127.0.0.1:8765/seed')
+    await report(a, 'seeded')
+    await launcher(a, 'stop control')
+    await shIn(a, 'rm -f ~/session-fixture.log')
+    await launcher(a, 'start control http://127.0.0.1:8765/check')
+    const ctrl = await report(a, 'check')
+    await launcher(a, 'stop control')
+    result(`(d) control without the policy, same VM restart: ${JSON.stringify(ctrl)}`)
+    expect(ctrl.session).toBe('no')
+    expect(ctrl.durable).toBe('yes')
+    await shIn(a, `sudo mv /tmp/cubicle-policy.off ${POLICY}`)
+
+    // The real flow: seed in A under the policy, finish A, check in B.
+    await shIn(a, 'rm -f ~/session-fixture.log')
+    await launcher(a, 'start main http://127.0.0.1:8765/seed')
+    await report(a, 'seeded')
+    svc.noteProfile(A, a.id, 'main', { path: '/home/cua/.cubicle/profiles/main', sites: ['127.0.0.1:8765'], last_verified_login: new Date().toISOString() })
+    const fin = await svc.finish(A, a.id)
+    result(`(d) finish A: ${JSON.stringify(fin)}`)
+    expect((fin.saved.identity as any).session_cookies).toBeUndefined()
+    expect(await gone(a.cua_id!)).toBe(true)
+
+    const b = await svc.create(A, 'sess-b', { identity: 'sess-id' })
+    listAsMigratable(b)
+    await fixture(b)
+    await launcher(b, 'start main http://127.0.0.1:8765/check')
+    const got = await report(b, 'check')
+    result(`(d) B after checkout: ${JSON.stringify(got)}`)
+    expect(got.session).toBe('yes')
+    expect(got.durable).toBe('yes')
+    expect(got.ls).toBe('present')
+    await svc.finish(A, b.id)
+    expect(await gone(b.cua_id!)).toBe(true)
+  }, 90 * 60_000)
   for (const point of ['checkpoint:after-bundle', 'checkpoint:after-commit', 'retire:after-destroy']) {
     test(`(c) host worker SIGKILLed at ${point}: the last committed generation and the files survive and the sweep completes it`, async () => {
       const n = point.replace(/\W/g, '')
