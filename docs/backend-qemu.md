@@ -1,8 +1,16 @@
 # QEMU backend (no Cua Spaces)
 
 `src/backend/qemu.ts` runs Linux computers directly on QEMU/HVF. It needs no Cua Spaces app, `cua` CLI, Cua daemon,
-`cua-spacesd`, or `~/.cua` record. It is a spike: it is registered as backend `qemu` (`CUBICLE_BACKEND=qemu` or
-`cubicle create --backend qemu`) and changes nothing for the default `cua-qemu` backend or any existing VM.
+`cua-spacesd`, or `~/.cua` record. It is registered as backend `qemu` and selectable, but it is **not the default**:
+new computers stay on `cua-qemu` until you switch, and nothing here touches an existing Cua VM.
+
+```sh
+cubicle backend            # which backend new computers get, and where that was set
+cubicle backend qemu       # write "backend": "qemu" to ~/.cubicle/config.json
+CUBICLE_BACKEND=qemu ...   # per process; wins over config.json
+cubicle create <name> --owner <agent> --backend qemu     # one computer, whatever the default
+cubicle doctor             # backend of each computer, and what still needs the cua CLI or Spaces
+```
 Dependencies and licenses: [licenses-runtime.md](licenses-runtime.md) (zero FSL components).
 
 ## Layout
@@ -102,6 +110,26 @@ completion plan says). There is no auto-update in the guest, by design.
 
 ## Takeover viewer
 
+Service layer (`Cubicle.takeover`, `src/viewers.ts`; the MCP tools `computer_takeover` and `computer_takeover_end`):
+
+* A URL is issued only for a computer the caller owns or holds the claim on (anyone else gets "No computer among yours").
+* It expires after `minutes` (default 30, at most 240; `CUBICLE_TAKEOVER_MINUTES`), and a computer has one live URL: a new one
+  ends the previous. The viewer proxy also keeps its own idle (15 min) and maximum limits.
+* It is revocable: `computer_takeover_end` (or the admin) ends the URL and any open session on it at once. It is ended
+  automatically when the computer stops, is erased, archived or retired, and by finish even if its lease was dropped by hand.
+* A `takeover` activity lease with the same expiry is held while the URL lives, so `computer_finish`, the sweep and archive
+  refuse to retire the computer under a person; ending the viewer ends the lease. Grants are listed without their URLs
+  (`listViewers`); only the holder or the admin can end one.
+* The proxy listens on `127.0.0.1` only (checked in tests) and the Mac's VNC server (below) is never published.
+* Grants live in the MCP process, like the proxy: after a restart no URL works, and the ledger lease lapses on its own.
+* A computer on the `cua-qemu` backend still hands out the Cua viewer URL, which cannot be revoked; the response says so and the lease still
+  protects the computer until it lapses.
+
+Mac computers (`lume-direct`) use the same proxy through the `setVncViewer` seam (`novncViewer`, registered by `makeService`): it dials
+Lume's VNC server on the Mac's loopback over TCP, refuses any other address, and puts the VNC password in the URL fragment
+(browser only, never sent to the proxy). Tested against a fake lume and a TCP echo; no Mac VM was started, so Lume's real VNC
+server through noVNC is not yet proven (its clipboard/cut-text support is also still open, see macos.md).
+
 `computer_takeover` prints `viewerUrl()`. The URL is one loopback URL:
 
 ```text
@@ -160,6 +188,50 @@ firmware to kernel, kernel 1.6 s, userspace 4.0 s (1.75 s waiting for the networ
 Launch (agent-bouncer admission plus `qemu -daemonize`) is under 1 s. A direct-kernel boot would drop the firmware
 five seconds, at the price of managing kernels outside the guest; not done.
 
+## Guest network
+
+Stock QEMU user-mode networking lets a guest connect to the Mac's own services (`10.0.2.2` is the Mac's loopback) and
+to the whole LAN. Here the netdev is:
+
+```text
+user,id=net0,restrict=on,hostfwd=tcp:127.0.0.1:<ssh port>-:22,guestfwd=tcp:10.0.2.100:1080-cmd:<bun> src/backend/qemu-gateway.ts
+```
+
+`restrict=on` isolates the guest: it cannot contact the host and nothing it sends is routed out. Only the two explicit
+forwards work: SSH in (loopback only) and the gateway. For each guest connection to `10.0.2.100:1080` QEMU starts one
+`qemu-gateway.ts` process (a SOCKS5 server on stdin/stdout, `src/socks.ts`). It resolves names on the Mac and dials
+**public internet addresses only**: loopback, RFC 1918, link-local, CGNAT/Tailscale, multicast and documentation ranges
+are refused (reply "not allowed"), and it tries every allowed address of a name, IPv4 first. Nothing listens on the
+Mac for it; the process lives as long as one connection. Sites see the Mac's public IP, as before.
+
+In the guest (`installNetworkPolicy`, idempotent, run on every connect, so existing computers pick it up): `/etc/cubicle/proxy`
+holds `socks5h://10.0.2.100:1080`; `cubicle-browser` (v9) starts Chromium with `--proxy-server` and no direct fallback,
+and WebRTC limited to proxied UDP; `/etc/environment` sets `ALL_PROXY` (curl, wget, most tools); apt has
+`Acquire::http(s)::Proxy`. sshd reads `/etc/environment` when a connection opens, so the backend closes its shared SSH
+connection after changing the policy.
+
+What this changes for a guest, honestly:
+
+* No direct route: `ip route` has only the `10.0.2.0/24` link. Anything that ignores proxy settings (a program that
+  opens its own sockets, `git` over `ssh`, `dig`), and anything that is not TCP (`ping`, raw UDP, QUIC, WebRTC
+  direct), gets no connection. Chromium falls back from QUIC to TCP by itself.
+* `CUBICLE_QEMU_NET=open` (and image builds, `network: 'open'`, recorded as `net` in `vm.json`) drops `restrict=on`: the old
+  unfiltered NAT, for debugging only.
+* `cubicle egress` is for cloud computers; qemu computers have no `direct` mode ([egress](egress.md)). `cubicle doctor`
+  reports the IP a qemu computer appears from, through the gateway.
+* Cost: one `bun` start per connection. 30 sequential HTTPS requests with `curl` took 6.3 s (0.2 s each including TLS).
+
+Proven on a real VM (`test/qemu-net.integration.test.ts`, Cua out of the path, three listeners on the Mac: loopback, the
+LAN address, and 0.0.0.0): direct connections to `10.0.2.2` (loopback and any-interface listeners), to the Mac's LAN
+IP, and to `1.1.1.1` all failed (curl exit 7); through the gateway, `127.0.0.1`, `localhost`, the Mac's LAN IP, `10.0.2.2`
+and `169.254.169.254` were all refused (SOCKS "not allowed", exit 97); zero connections reached any listener. Through the
+gateway: the guest's public IP equalled the Mac's, `curl https://example.com` 200 with no flags (from
+`/etc/environment`), `apt-get update` fetched 44.5 MB and `apt-get install` worked, headless Chromium through the
+launcher loaded `https://example.com` and could not load pages from the Mac's loopback or LAN listeners, and the policy
+survived a stop and start. Not tested: IPv6-only sites, a guest whose root user removes the proxy settings (it is root in
+its own VM and still cannot leave: the restriction is in QEMU, not in the guest), the QEMU build's behaviour on versions
+other than 11.1.4.
+
 ## Security
 
 * Host ports: one per running VM, `127.0.0.1` only, SSH. Nothing else listens, including VNC. The viewer's HTTP
@@ -169,10 +241,8 @@ five seconds, at the price of managing kernels outside the guest; not done.
   travels in the seed ISO, which lives in the same directory.
 * No secrets on command lines: shell commands and file contents travel on stdin; the viewer token is in the URL
   only (printed once by `computer_takeover`; do not log it); `spawn` is the exception and is documented.
-* Guest to host: QEMU user-mode NAT lets the guest reach the Mac's loopback services at `10.0.2.2` and the internet.
-  The Cua backend's `cua-netgw` filters that; this backend does not yet. Before this is the default, add a
-  `restrict=on` network with an explicit forward-only proxy, or a host firewall rule. Browsers in the guest are not
-  otherwise isolated from the Mac's network.
+* Guest to host: the guest cannot reach the Mac's loopback services, its LAN or link-local addresses, and cannot
+  reach the internet except through one filtering gateway (next section).
 * The guest user has passwordless `sudo` (the provisioning and the launcher need it), as in the Cua image.
 * The base image is read-only and checked by sha256 before every create.
 
@@ -182,6 +252,10 @@ five seconds, at the price of managing kernels outside the guest; not done.
   transport and "secret never on a command line", stop/start, backup, image references, failed-boot cleanup, the
   viewer proxy (token, host, origin, path escape, WebSocket echo through a tunnel, expiry, revocation), and a source
   check that nothing mentions Cua.
+* `test/qemu-net.test.ts` (netdev argument, guest policy files, the stdio gateway refusing loopback/LAN), `test/viewers.test.ts`
+  (service-layer viewers, the proxy for a Mac VNC target), `test/backend-choice.test.ts` (default backend, doctor).
+* `test/qemu-net.integration.test.ts` (`CUBICLE_REAL_QEMU_NET=1`): the isolation proof above.
+* `test/identities.integration.test.ts` with `CUBICLE_REAL_QEMU_IDENTITIES=1`: the identity experiments on this backend.
 * `test/qemu.integration.test.ts` (`CUBICLE_REAL_QEMU=1`, through heavy-job, with `HOME` set to an empty directory,
   `CUBICLE_CUA_BIN=/nonexistent/cua`, no `cua` on `PATH`; a poller fails the run if any new Cua process that
   descends from the test appears): create, commands, files, screenshot, apt, browser launcher on a persistent
@@ -192,15 +266,30 @@ five seconds, at the price of managing kernels outside the guest; not done.
 
 ## What is left before this could be the default
 
-1. Guest-to-host network filtering (above) and an egress story equal to `cua-netgw`.
-2. Service integration: `computer_takeover` shows the URL, but ownership transfer, token scoping per owner, and
-   revocation when a lease ends are the service's job. Registration is one line in `src/setup.ts`; the default is
-   unchanged.
+1. ~~Guest-to-host network filtering~~ done (above). Still open: IPv6 through the gateway is untested and the gateway is
+   one process per connection.
+2. ~~Service integration~~ done for viewers (above) and for identities/finish (identities-experiments.md, the same
+   experiment re-run on this backend). Still open: nothing flips the default; that is a decision after migration.
 3. Image lifecycle: GC using `imageReferences()`, scheduled rebuilds, a tested upgrade/rollback of Chromium on a
    cloned identity generation, snapshot-pinned apt for bit-for-bit rebuilds, signing the manifest.
 4. A warm pool or direct-kernel boot to close the 14 s vs 8 s create gap; suspend (`savevm`) for `suspend()`.
 5. Migration of existing Cua VMs (inventory and holds first, per the plan): these are different disks and guests;
    nothing here reads them.
-6. macOS computers still need the direct Lume transport (separate workstream).
+6. macOS computers: the direct Lume transport exists (`lume-direct`, macos.md) and now has the takeover viewer wired, but no real Mac was
+   started or cut over in this work.
 7. A headed-browser check of the viewer on a real desktop browser, including the owner's keyboard layout, and a
    clipboard helper in the page if automatic OS clipboard sync is wanted (noVNC has none).
+
+## What still depends on Cua (what blocks removing Spaces)
+
+`cubicle doctor` prints this per computer ("backend ...", "needs (...)", "Spaces removable"). As of this work:
+
+* **Linux computers on `qemu`: nothing.** Create, boot, shell, files, screenshot, browser, takeover viewer, backup/restore,
+  identity checkout, checkpoint, finish and retirement all ran with an empty `HOME`, `CUBICLE_CUA_BIN=/nonexistent/cua`, no
+  `cua` on `PATH` and a process poller that found no Cua process.
+* **Every existing computer is on `cua-qemu` or `cua-lume`** (and legacy VMs not in the ledger): they need the cua CLI and the
+  Spaces daemon until they are migrated or retired. Nothing migrates them automatically. `cubicle inventory` lists them.
+* **macOS:** `lume-direct` needs no Cua CLI or Spaces, but still the `lume` binary (taken from Cua's runtime folder unless on
+  PATH, and `lume serve` is run by Spaces today), the Cua-built macOS image, and the guest Cua Driver with its permission
+  grants. The two shared Macs are still registered as `cua-lume` until their gated cutover.
+* **The default is still `cua-qemu`.** Flipping it (`cubicle backend qemu`) is a separate decision.

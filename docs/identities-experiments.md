@@ -75,3 +75,22 @@ but were not tested with a real power loss.
   the database check and the cookie counting cover both locations.
 - QEMU guests have no route to the Mac or to each other, so the shared-server concurrency
   experiment needs a fixture inside one VM.
+
+## The same experiments on the Cua-free `qemu` backend (December 22 2026)
+
+`CUBICLE_REAL_QEMU_IDENTITIES=1 bun test test/identities.integration.test.ts` (through heavy-job, `env -i` with an empty `HOME`,
+`CUBICLE_CUA_BIN=/nonexistent/cua`, no `cua` on `PATH`; the test refuses to run otherwise and a poller fails it if a Cua process
+descended from it appears). Same fixtures, same assertions, VMs named `cubicle-test-idn<run>-*`, all deleted afterwards.
+
+* (a) A to B: A signed into the fixture (HttpOnly cookie, localStorage, IndexedDB, service worker with a CacheStorage marker), wrote
+  `~/work/output/result.txt`; finish took under a second, A's VM directory and QEMU process were gone; B, a fresh VM from the
+  identity, was authenticated with no password, had localStorage, IndexedDB, `sw=1`, the CacheStorage marker and the file.
+* (b) B and C created in parallel from one generation, both running, each with its own private profile copy; tolerant fixture
+  accepted both copies, rotating fixture revoked on replay (the expected difference); two parallel checkpoints kept three
+  generations, the later sequence is the default.
+* (c) The host worker SIGKILLed at `checkpoint:after-bundle`, `checkpoint:after-commit` and `retire:after-destroy`: in each case the
+  sweep finished the retirement, the VM was gone, and the saved generation held the synthetic cookie and the project file byte for
+  byte; a second sweep did nothing.
+* Two runs, 6 of 6 each: one before the guest network was restricted, one after (guests behind `restrict=on` with the gateway;
+  `qemu.integration.test.ts` also passed there, 9 of 9). Two things only the qemu backend needed: the `(b)` and `(c)` waits use the QEMU registry
+  instead of `cua sandbox ls`, and `cubicle-browser` now adds the gateway proxy flags (loopback fixtures bypass the proxy).
