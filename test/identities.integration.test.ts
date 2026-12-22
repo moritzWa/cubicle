@@ -1,0 +1,379 @@
+/**
+ * Real QEMU VMs, real Chromium: identity checkout, checkpoint, finish and crash recovery.
+ * Slow and heavy, so only with CUBICLE_REAL_CUA=1:
+ *
+ *   CUBICLE_REAL_CUA=1 bun test test/identities.integration.test.ts --timeout 7200000
+ *
+ * Creates and deletes only VMs named cubicle-test-idn<run>-*. Synthetic cookies and a local fixture only:
+ * no real site, no real account, no real browser profile. Results are logged as "RESULT ..." lines.
+ */
+import { test, expect, describe, afterAll } from 'bun:test'
+import { join } from 'node:path'
+import { randomBytes } from 'node:crypto'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { Database } from 'bun:sqlite'
+
+const REAL = process.env.CUBICLE_REAL_CUA === '1'
+const run = randomBytes(2).toString('hex')
+const prefix = `cubicle-test-idn${run}-`
+const home = mkdtempSync(join(tmpdir(), 'cubicle-idn-real-'))
+const keyFile = join(home, 'key.txt')
+const holdsFile = join(home, 'migration-holds.json')
+if (REAL) {
+  Bun.spawnSync(['age-keygen', '-o', keyFile])
+  writeFileSync(join(home, 'recipient.txt'), Bun.spawnSync(['age-keygen', '-y', keyFile]).stdout.toString().trim() + '\n')
+  Object.assign(process.env, {
+    CUBICLE_HOME: home,
+    CUBICLE_CUA_PREFIX: prefix,
+    CUBICLE_ARCHIVE_RECIPIENT_FILE: join(home, 'recipient.txt'),
+    CUBICLE_ARCHIVE_IDENTITY: keyFile,
+    CUBICLE_HOLDS_FILE: holdsFile,
+    CUBICLE_BACKEND: 'cua-qemu',
+  })
+}
+
+const { Ledger } = await import('../src/ledger')
+const { Cubicle } = await import('../src/service')
+const { CuaBackend } = await import('../src/backend/cua')
+const { issueToken, callerFromToken } = await import('../src/identity')
+const { holdFor } = await import('../src/holds')
+
+const cua = (args: string[]) => {
+  const r = Bun.spawnSync(['cua', ...args], { stdout: 'pipe', stderr: 'pipe' })
+  return { ok: r.success, out: r.stdout.toString() + r.stderr.toString() }
+}
+const ourSandboxes = () =>
+  (JSON.parse(cua(['--json', 'sandbox', 'ls', '--local']).out || '[]') as any[]).map((s) => String(s.name ?? s.id).replace(/^local:/, '')).filter((n) => n.startsWith(prefix))
+const gone = async (handle: string) => {
+  for (let i = 0; i < 30; i++) {
+    if (!ourSandboxes().includes(handle.replace(/^local:/, ''))) return true
+    await Bun.sleep(1000)
+  }
+  return false
+}
+
+const log = (s: string) => console.log(`[${new Date().toISOString().slice(11, 19)}] ${s}`)
+const result = (s: string) => console.log(`RESULT ${s}`)
+
+const ledger = REAL ? new Ledger() : (undefined as any)
+const holds = () => (existsSync(holdsFile) ? JSON.parse(await_read(holdsFile)).holds : {})
+function await_read(f: string) {
+  return require('node:fs').readFileSync(f, 'utf8')
+}
+/** The hold list the real holdFor reads: only this run's own VM is listed, as migratable. */
+function listAsMigratable(c: { cua_id: string | null; cua_uid: string | null }) {
+  const name = c.cua_id!.replace(/^local:/, '')
+  const h = holds()
+  h[name] = { id: name, uid: c.cua_uid, verdict: 'migratable', reasons: ['test VM of this run'] }
+  writeFileSync(holdsFile, JSON.stringify({ version: 1, generated_at: new Date().toISOString(), generated_at_ms: Date.now(), holds: h }))
+}
+const mkSvc = () =>
+  new Cubicle(ledger, { 'cua-qemu': new CuaBackend() }, {
+    defaultBackend: 'cua-qemu',
+    prefix,
+    lockOpts: { ttlMs: 8000 },
+    holdCheck: (c) => holdFor(c.cua_id ?? c.name, { uid: c.cua_uid, file: holdsFile }),
+  })
+const svc = REAL ? mkSvc() : (undefined as any)
+
+afterAll(() => {
+  if (!REAL) return
+  for (const name of ourSandboxes()) cua(['sandbox', 'rm', `local:${name}`, '--force'])
+  rmSync(home, { recursive: true, force: true })
+})
+
+const FIXTURE = String.raw`
+import http.server, sys, urllib.parse
+TOKEN = sys.argv[1]
+LOG = '/home/cua/fixture.log'
+JS = """
+const idbGet = () => new Promise(res => { const r = indexedDB.open('fxdb', 1); r.onupgradeneeded = () => r.result.createObjectStore('s'); r.onerror = () => res('err');
+  r.onsuccess = () => { const g = r.result.transaction('s').objectStore('s').get('k'); g.onsuccess = () => res(g.result || 'none'); g.onerror = () => res('err') } });
+const idbPut = v => new Promise(res => { const r = indexedDB.open('fxdb', 1); r.onupgradeneeded = () => r.result.createObjectStore('s'); r.onerror = () => res('err');
+  r.onsuccess = () => { const tx = r.result.transaction('s', 'readwrite'); tx.objectStore('s').put(v, 'k'); tx.oncomplete = () => res('ok') } });
+const q = o => '/report?' + new URLSearchParams(o).toString();
+"""
+class H(http.server.BaseHTTPRequestHandler):
+    def log_message(self, fmt, *a): pass
+    def send(self, body, ctype='text/html', headers=()):
+        self.send_response(200); self.send_header('Content-Type', ctype)
+        for k, v in headers: self.send_header(k, v)
+        self.end_headers(); self.wfile.write(body.encode())
+    def do_GET(self):
+        u = urllib.parse.urlparse(self.path)
+        if u.path == '/login':
+            self.send("<h1>login</h1><script>" + JS + """
+              localStorage.setItem('fx_ls', 'ls-""" + TOKEN[:8] + """');
+              (async () => {
+                await idbPut('idb-""" + TOKEN[:8] + """');
+                const reg = await navigator.serviceWorker.register('/sw.js');
+                await navigator.serviceWorker.ready;
+                await new Promise(r => setTimeout(r, 1500));
+                await fetch(q({step: 'login-done'}));
+              })();</script>""", headers=[('Set-Cookie', 'sid=' + TOKEN + '; Path=/; Max-Age=31536000; HttpOnly; SameSite=Lax')])
+        elif u.path == '/sw.js':
+            self.send("self.addEventListener('install', e => { self.skipWaiting(); e.waitUntil(caches.open('fxmarker').then(c => c.put('/m', new Response('sw-marker')))) });"
+                      "self.addEventListener('activate', e => e.waitUntil(clients.claim()));", 'application/javascript')
+        elif u.path == '/check':
+            auth = 'yes' if ('sid=' + TOKEN) in (self.headers.get('Cookie') or '') else 'no'
+            self.send("<h1>AUTH=" + auth + "</h1><script>" + JS + """
+              (async () => {
+                const regs = await navigator.serviceWorker.getRegistrations();
+                const c = await caches.open('fxmarker'); const m = await c.match('/m');
+                await fetch(q({step: 'check', auth: '""" + auth + """', ls: localStorage.getItem('fx_ls') || 'none', idb: await idbGet(), sw: String(regs.length), cs: m ? await m.text() : 'none'}));
+              })();</script>""")
+        elif u.path == '/report':
+            open(LOG, 'a').write(u.query + '\n'); self.send('ok')
+        else:
+            self.send('ok')
+http.server.HTTPServer(('127.0.0.1', 8765), H).serve_forever()
+`
+
+const SYNTH_PROFILE = String.raw`
+import sqlite3, os
+d = os.path.expanduser('~/.cubicle/profiles/main'); os.makedirs(d + '/Default/Network', exist_ok=True)
+open(d + '/Local State', 'w').write('{}'); open(d + '/Default/Preferences', 'w').write('{}')
+c = sqlite3.connect(d + '/Default/Network/Cookies'); c.execute('create table cookies (host_key text, name text, value text)')
+c.execute("insert into cookies values ('.example.test', 'synthetic_session', ?)", (os.environ['SYNTH'],)); c.commit(); c.close()
+os.makedirs(os.path.expanduser('~/work/output'), exist_ok=True); open(os.path.expanduser('~/work/output/f.txt'), 'w').write(os.environ['SYNTH'])
+`
+
+describe.skipIf(!REAL)('real VMs: identity checkout, finish, concurrent copies, crash recovery', () => {
+  const A = REAL ? callerFromToken(ledger, issueToken(ledger, { name: 'agent-a' }).token, {}) : (undefined as any)
+  const TOKEN = `t${randomBytes(8).toString('hex')}`
+  const id = (c: { id: string }) => c.id
+  const shIn = (c: { id: string }, cmd: string, ms = 60_000) => svc.use(A, c.id, (vm: any) => vm.sh(cmd, ms))
+  const launcher = (c: { id: string }, cmd: string) => svc.use(A, c.id, (vm: any) => vm.x(`cubicle-browser ${cmd}`, 120_000))
+  const startFixture = (c: { id: string }) =>
+    svc.use(A, c.id, async (vm: any) => {
+      await vm.writeFile('/home/cua/fixture.py', FIXTURE)
+      await vm.sh(`rm -f ~/fixture.log; setsid python3 ~/fixture.py ${TOKEN} </dev/null >/dev/null 2>&1 & sleep 1; curl -s 127.0.0.1:8765/ping`)
+    })
+  const waitReport = async (c: { id: string }, step: string, ms = 90_000) => {
+    const t0 = Date.now()
+    while (Date.now() - t0 < ms) {
+      const lines = (await shIn(c, 'cat ~/fixture.log 2>/dev/null')).split('\n').filter((l: string) => l.includes(`step=${step}`))
+      if (lines.length) return Object.fromEntries(new URLSearchParams(lines.at(-1)))
+      await Bun.sleep(1500)
+    }
+    throw new Error(`no ${step} report from the page within ${ms} ms`)
+  }
+  const extract = (bundle: string) => {
+    const dir = mkdtempSync(join(home, 'x-'))
+    const p = Bun.spawnSync(['bash', '-c', `age -d -i ${keyFile} "${bundle}" | tar -xzf - -C "${dir}"`])
+    if (p.exitCode !== 0) throw new Error('cannot decrypt ' + bundle)
+    return dir
+  }
+
+  let identityId = ''
+  let generation1 = ''
+  let hostFixture: ReturnType<typeof Bun.serve> | null = null
+  const rot = { current: '', seen: new Set<string>(), revoked: false, hits: [] as string[] }
+
+  test('(a) A signs into a localhost HTTPS-free fixture (HttpOnly cookie, localStorage, IndexedDB, service worker) and writes a project file; finish A; its VM is gone; B from the identity is authenticated and has the file', async () => {
+    svc.createIdentity(A, 'exp-id')
+    const a = await svc.create(A, 'exp-a', { identity: 'exp-id', project: 'exp-proj' })
+    listAsMigratable(a)
+    log(`A ${a.cua_id} chromium=${a.chromium_version}`)
+    await startFixture(a)
+    await shIn(a, `mkdir -p ~/work/output && echo "result-${TOKEN}" > ~/work/output/result.txt`)
+    log('A browser start: ' + (await launcher(a, 'start main http://127.0.0.1:8765/login')).trim())
+    const done = await waitReport(a, 'login-done')
+    log('A login page done: ' + JSON.stringify(done))
+    await launcher(a, 'start main http://127.0.0.1:8765/check')
+    const pre = await waitReport(a, 'check')
+    result(`(a) A before finish: ${JSON.stringify(pre)}`)
+    expect(pre.auth).toBe('yes')
+    svc.noteProfile(A, a.id, 'main', { path: '/home/cua/.cubicle/profiles/main', sites: ['127.0.0.1:8765'], last_verified_login: new Date().toISOString() })
+
+    const t0 = Date.now()
+    const fin = await svc.finish(A, a.id)
+    result(`(a) finish ${JSON.stringify(fin)} in ${Date.now() - t0} ms`)
+    expect(fin.state).toBe('retired')
+    expect(await gone(a.cua_id!)).toBe(true)
+    result(`(a) A's VM ${a.cua_id} is gone: ${!ourSandboxes().includes(a.cua_id!.replace(/^local:/, ''))}`)
+    identityId = ledger.computer(a.id)!.identity_id!
+    generation1 = ledger.identity(identityId)!.default_version!
+    const v = ledger.version('identity', generation1)!
+    result(`(a) generation 1: ${v.bytes} bytes, validation=${v.validation}, members=${(v.manifest as any).members}`)
+    const names = Bun.spawnSync(['bash', '-c', `age -d -i ${keyFile} "${v.bundle_path}" | tar -tzf -`]).stdout.toString()
+    for (const k of ['Service Worker', 'IndexedDB', 'Local Storage', 'Network/Cookies']) result(`(a) bundle has ${k}: ${names.includes(k)}`)
+
+    // B: a different fresh VM from the same identity
+    const b = await svc.create(A, 'exp-b', { identity: 'exp-id', project: 'exp-proj' })
+    listAsMigratable(b)
+    expect(b.id).not.toBe(a.id)
+    expect(await shIn(b, 'cat ~/work/output/result.txt')).toContain(`result-${TOKEN}`)
+    result('(a) B has the project file result.txt')
+    await startFixture(b)
+    await launcher(b, 'start main http://127.0.0.1:8765/check')
+    const post = await waitReport(b, 'check')
+    result(`(a) B after restore, no password entered: ${JSON.stringify(post)}`)
+    expect(post.auth).toBe('yes')
+    expect(post.ls).toBe(`ls-${TOKEN.slice(0, 8)}`)
+    expect(post.idb).toBe(`idb-${TOKEN.slice(0, 8)}`)
+    result(`(a) service worker registered in B: sw=${post.sw}, CacheStorage marker=${post.cs}`)
+    expect(post.sw).toBe('1')
+    expect(post.cs).toBe('sw-marker')
+    await svc.finish(A, b.id)
+    expect(await gone(b.cua_id!)).toBe(true)
+  }, 90 * 60_000)
+
+  test('(b) two concurrent copies of one generation: a tolerant fixture accepts both, a rotating one signs the second out', async () => {
+    // host-side fixtures, reached from the VMs at the QEMU gateway
+    hostFixture = Bun.serve({
+      port: 0,
+      hostname: '0.0.0.0',
+      fetch(req) {
+        const u = new URL(req.url)
+        const cookie = req.headers.get('cookie') ?? ''
+        const get = (n: string) => cookie.match(new RegExp(`${n}=([^;]+)`))?.[1]
+        const html = (t: string, h: Record<string, string> = {}) => new Response(`<h1>${t}</h1>`, { headers: { 'content-type': 'text/html', ...h } })
+        rot.hits.push(`${u.pathname} ${get('rot') ?? '-'}`)
+        if (u.pathname === '/ping') return new Response('pong')
+        if (u.pathname === '/tol/login') return html('login', { 'set-cookie': 'tol=TOLERANT; Path=/; Max-Age=3600; HttpOnly' })
+        if (u.pathname === '/tol/check') return html(`TOL_AUTH=${get('tol') === 'TOLERANT' ? 'yes' : 'no'}`)
+        if (u.pathname === '/rot/login') {
+          rot.current = 'T1'
+          rot.revoked = false
+          rot.seen.clear()
+          return html('login', { 'set-cookie': 'rot=T1; Path=/; Max-Age=3600; HttpOnly' })
+        }
+        if (u.pathname === '/rot/check') {
+          const v = get('rot')
+          if (rot.revoked) return html('ROT_AUTH=no-revoked')
+          if (v && v === rot.current) {
+            rot.seen.add(v)
+            rot.current = `T${rot.seen.size + 1}`
+            return html('ROT_AUTH=yes', { 'set-cookie': `rot=${rot.current}; Path=/; Max-Age=3600; HttpOnly` })
+          }
+          if (v && rot.seen.has(v)) {
+            rot.revoked = true
+            return html('ROT_AUTH=no-replay-revoked')
+          }
+          return html('ROT_AUTH=no')
+        }
+        return new Response('ok')
+      },
+    })
+    const port = hostFixture.port
+    // A signs in to both host fixtures and the generation is saved
+    const a = await svc.create(A, 'conc-a', { identity: 'conc-id' }).catch(async () => {
+      svc.createIdentity(A, 'conc-id')
+      return svc.create(A, 'conc-a', { identity: 'conc-id' })
+    })
+    listAsMigratable(a)
+    const gw = (await shIn(a, "ip route | awk '/default/ {print $3}'")).trim()
+    const reach = (await shIn(a, `curl -s -m 8 http://${gw}:${port}/ping`)).trim()
+    result(`(b) VM gateway ${gw}, host fixture reachable from the VM: ${reach === 'pong'}`)
+    if (reach !== 'pong') {
+      await svc.finish(A, a.id, { discard: true }).catch(() => {})
+      result('(b) NOT RUN: the VM cannot reach a host-side fixture (gateway/firewall)')
+      return
+    }
+    const base = `http://${gw}:${port}`
+    await launcher(a, `start main ${base}/tol/login`)
+    await Bun.sleep(4000)
+    await launcher(a, `start main ${base}/rot/login`)
+    await Bun.sleep(4000)
+    svc.noteProfile(A, a.id, 'main', { path: '/home/cua/.cubicle/profiles/main', sites: ['fixture'] })
+    await svc.finish(A, a.id)
+    expect(await gone(a.cua_id!)).toBe(true)
+
+    // two computers from the same generation, running at the same time
+    const [b, c] = await Promise.all([svc.create(A, 'conc-b', { identity: 'conc-id' }), svc.create(A, 'conc-c', { identity: 'conc-id' })])
+    listAsMigratable(b)
+    listAsMigratable(c)
+    const bv = ledger.computer(b.id)!.base_version
+    const cv = ledger.computer(c.id)!.base_version
+    result(`(b) B and C both running from generation ${bv === cv ? 'the same' : 'DIFFERENT'} (${bv})`)
+    expect(bv).toBe(cv)
+    expect((await new CuaBackend().status(b.cua_id!)).status).toBe('running')
+    expect((await new CuaBackend().status(c.cua_id!)).status).toBe('running')
+    const check = async (vm: { id: string }, path: string) => {
+      const dom = await launcher(vm, `dump main ${base}${path}`)
+      return dom.match(/(?:TOL|ROT)_AUTH=[a-z-]+/)?.[0] ?? `unreadable: ${dom.slice(0, 120)}`
+    }
+    const res = {
+      tol_b: await check(b, '/tol/check'),
+      tol_c: await check(c, '/tol/check'),
+      rot_b: await check(b, '/rot/check'),
+      rot_c: await check(c, '/rot/check'),
+      rot_b_again: await check(b, '/rot/check'),
+    }
+    result(`(b) concurrent copies: ${JSON.stringify(res)}`)
+    expect(res.tol_b).toBe('TOL_AUTH=yes')
+    expect(res.tol_c).toBe('TOL_AUTH=yes')
+    expect(res.rot_b).toBe('ROT_AUTH=yes')
+    // The second copy presents a rotated-out token: the server treats it as replay and revokes the session. Recorded, not a copy bug.
+    result(`(b) rotating fixture: first copy ${res.rot_b}, second copy ${res.rot_c}, first copy again ${res.rot_b_again}`)
+    expect(res.rot_c).not.toBe('ROT_AUTH=yes')
+
+    // both branches checkpoint and are kept; the later checkpoint is the default
+    await Promise.all([svc.checkpoint(A, b.id), svc.checkpoint(A, c.id)])
+    const idn = ledger.identity(ledger.computer(b.id)!.identity_id!)!
+    const versions = ledger.versions('identity', idn.id)
+    result(`(b) generations after two parallel checkpoints: ${versions.map((v) => `g${v.generation}@seq${v.seq}${v.id === idn.default_version ? '*' : ''}`).join(' ')} (* default)`)
+    expect(versions.length).toBe(3)
+    await svc.finish(A, b.id)
+    await svc.finish(A, c.id)
+    expect(await gone(b.cua_id!)).toBe(true)
+    expect(await gone(c.cua_id!)).toBe(true)
+    hostFixture.stop(true)
+  }, 120 * 60_000)
+
+  for (const point of ['checkpoint:after-bundle', 'checkpoint:after-commit', 'retire:after-destroy']) {
+    test(`(c) host worker SIGKILLed at ${point}: the last committed generation and the files survive and the sweep completes it`, async () => {
+      const n = point.replace(/\W/g, '')
+      const synth = `synthetic-${point}-${randomBytes(3).toString('hex')}`
+      svc.createIdentity(A, `kid-${n}`)
+      const k = await svc.create(A, `kill-${n}`.slice(0, 30), { identity: `kid-${n}`, project: `kprj-${n}` })
+      listAsMigratable(k)
+      await svc.use(A, k.id, async (vm: any) => {
+        await vm.writeFile('/home/cua/synth.py', SYNTH_PROFILE)
+        await vm.sh(`SYNTH=${synth} python3 ~/synth.py`)
+      })
+      const idn = ledger.identity(ledger.computer(k.id)!.identity_id!)!
+      const prj = ledger.project(ledger.computer(k.id)!.project_id!)!
+      const worker = Bun.spawn(['bun', join(import.meta.dir, 'fixtures/finish-worker.ts'), k.id, point], { env: { ...process.env, CUBICLE_TEST_LEASE_MS: '8000' }, stdout: 'pipe', stderr: 'pipe' })
+      const code = await worker.exited
+      result(`(c) ${point}: worker exit code ${code}, signal ${worker.signalCode}`)
+      expect(worker.signalCode).toBe('SIGKILL')
+      const row = ledger.computer(k.id)!
+      const committed = ledger.versions('identity', idn.id).length
+      const vmUp = ourSandboxes().includes(k.cua_id!.replace(/^local:/, ''))
+      result(`(c) ${point}: after the kill: committed generations=${committed}, VM exists=${vmUp}, retire_state=${row.retire_state}, bundle files=${existsSync(join(home, 'identities', idn.id)) ? readdirSync(join(home, 'identities', idn.id)).length : 0}`)
+      if (point === 'checkpoint:after-bundle') {
+        expect(committed).toBe(0)
+        expect(vmUp).toBe(true)
+      }
+      if (point === 'checkpoint:after-commit') {
+        expect(committed).toBe(1)
+        expect(vmUp).toBe(true)
+      }
+      if (point === 'retire:after-destroy') {
+        expect(committed).toBe(1)
+        expect(vmUp).toBe(false)
+        expect(row.retire_state).toBe('deleting')
+      }
+      await Bun.sleep(9_000) // the dead process's lease lapses
+      const out = await mkSvc().reconcile()
+      result(`(c) ${point}: sweep reconcile -> ${JSON.stringify(out.map((o) => o.action))}`)
+      expect(ledger.computer(k.id)!.retire_state).toBe('retired')
+      expect(await gone(k.cua_id!)).toBe(true)
+      const versions = ledger.versions('identity', idn.id)
+      expect(versions.length).toBe(1)
+      const dir = extract(versions[0]!.bundle_path!)
+      const db = new Database(join(dir, '.cubicle/profiles/main/Default/Network/Cookies'), { readonly: true })
+      const cookie = (db.query('select value from cookies').get() as any).value
+      db.close()
+      const wdir = extract(ledger.versions('workspace', prj.id)[0]!.bundle_path!)
+      const file = await Bun.file(join(wdir, 'work/output/f.txt')).text()
+      result(`(c) ${point}: the saved generation holds the synthetic cookie (${cookie === synth}) and the project file (${file === synth})`)
+      expect(cookie).toBe(synth)
+      expect(file).toBe(synth)
+      expect((await mkSvc().reconcile()).length).toBe(0)
+    }, 40 * 60_000)
+  }
+})
