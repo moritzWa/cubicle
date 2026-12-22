@@ -50,13 +50,23 @@ export function readHolds(file = holdsPath()): HoldFile | null {
 }
 
 /**
- * Is this VM held? `uid` is the VM's current created_at|digest when the caller
+ * Is this VM held? `ephemeral`: the caller vouches (from the ledger row) that the
+ * computer was made by the identity flow; see the exemption below. `uid` is the VM's current created_at|digest when the caller
  * has it (ledger cua_uid); a mismatch means the inventoried VM is gone and the
  * name now belongs to another one.
  */
-export function holdFor(handle: string, opts: { uid?: string | null; file?: string; now?: number; maxAgeMs?: number } = {}): HoldDecision {
+export function holdFor(
+  handle: string,
+  opts: { uid?: string | null; file?: string; now?: number; maxAgeMs?: number; ephemeral?: boolean } = {},
+): HoldDecision {
   const hold = (reasons: string[], verdict: HoldDecision['verdict'] = 'unknown'): HoldDecision => ({ held: true, verdict, reasons })
+  const exists = existsSync(opts.file ?? holdsPath())
   const f = readHolds(opts.file)
+  // A computer made by the identity flow (ledger row with identity_id or project_id, not adopted or shared)
+  // postdates the legacy inventory: it is not in the file, and a running one is not "migratable".
+  // The exemption covers only a VM the inventory does not list; a listed VM obeys its entry.
+  if (opts.ephemeral && (!exists || (f && !f.holds[bareName(handle)])))
+    return { held: false, verdict: 'migratable', reasons: ['made by the identity flow, so it is not part of the legacy migration inventory'] }
   if (!f) return hold(['no readable migration inventory (run: cubicle inventory); unknown means hold'])
   const age = (opts.now ?? Date.now()) - f.generated_at_ms
   if (age > (opts.maxAgeMs ?? HOLD_MAX_AGE_MS)) return hold([`the inventory is ${Math.round(age / 3_600_000)} h old; run cubicle inventory again`])

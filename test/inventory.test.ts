@@ -286,6 +286,22 @@ describe('hold list', () => {
     expect(holdFor('cubicle-ok-1', { file, now: at }).held).toBe(true)
   })
 
+  test('ephemeral identity-flow computers pass only when the inventory does not list them', async () => {
+    const dir = tmp()
+    const file = join(dir, 'h.json')
+    writeHoldFile(await inv(), file)
+    const at = NOW + 60_000
+    expect(holdFor('cubicle-new-1', { file, now: at })).toMatchObject({ held: true, verdict: 'unknown' })
+    expect(holdFor('cubicle-new-1', { file, now: at, ephemeral: true }).held).toBe(false)
+    // listed VMs obey their entry, ephemeral or not
+    expect(holdFor('cubicle-busy-1', { file, now: at, ephemeral: true })).toMatchObject({ held: true, verdict: 'busy' })
+    // no inventory yet: nothing legacy to protect
+    expect(holdFor('cubicle-new-1', { file: join(dir, 'none.json'), ephemeral: true }).held).toBe(false)
+    // an unreadable file cannot prove the VM is unlisted
+    writeFileSync(file, '{not json')
+    expect(holdFor('cubicle-new-1', { file, now: at, ephemeral: true }).held).toBe(true)
+  })
+
   test('assertNotHeld throws HeldError with the reasons', async () => {
     const dir = tmp()
     const file = join(dir, 'h.json')
