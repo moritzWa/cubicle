@@ -368,6 +368,11 @@ export class QemuTransport implements Transport {
     const { viewerFor } = await import('./qemu-viewer')
     return viewerFor(this)
   }
+
+  async viewer(opts: { ttlMs?: number } = {}) {
+    const { viewerGrantFor } = await import('./qemu-viewer')
+    return viewerGrantFor(this, opts)
+  }
 }
 
 // ---- backend ------------------------------------------------------------------
@@ -609,6 +614,7 @@ export class QemuBackend implements Backend {
       if (!(await this.waitGone(name, 90_000))) await this.kill(name)
     }
     this.closeSsh(name)
+    ;(await import('./qemu-viewer')).closeViewer(name)
     const cur = readRecord(name)
     if (cur) writeRecord({ ...cur, ssh_port: null, pid: null })
   }

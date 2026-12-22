@@ -13,6 +13,12 @@ export class FakeBackend implements Backend {
   failStart = new Set<string>()
   failConnect = new Set<string>()
   calls: string[] = []
+  /** Takeover grants handed out by transports (they stand for a viewer proxy's URLs). */
+  viewerGrants: { handle: string; ttlMs: number | undefined; expiresAt: number; revoked: boolean }[] = []
+  /** Time the fake proxy uses for expiry; a test with a controlled clock replaces it. */
+  clock: () => number = Date.now
+  /** false: a transport without viewer(), like Cua's, whose URL cannot be revoked. */
+  revocableViewer = true
   /** Called inside every sh(); a test can return a promise to hold the command open. */
   onSh: (handle: string, cmd: string) => Promise<void> | void = () => {}
   /**
@@ -92,6 +98,15 @@ export class FakeBackend implements Backend {
       async viewerUrl() {
         return `http://viewer/${handle}`
       },
+      ...(self.revocableViewer
+        ? {
+            async viewer(opts?: { ttlMs?: number }) {
+              const g = { handle, ttlMs: opts?.ttlMs, expiresAt: self.clock() + (opts?.ttlMs ?? 3600_000), revoked: false }
+              self.viewerGrants.push(g)
+              return { url: `http://viewer/${handle}/${self.viewerGrants.length}`, expiresAt: g.expiresAt, revoke: () => void (g.revoked = true) }
+            },
+          }
+        : {}),
     }
   }
 

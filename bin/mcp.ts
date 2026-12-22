@@ -514,16 +514,31 @@ server.registerTool(
   {
     title: 'Takeover',
     description:
-      'Get a URL where the user can see and control the computer themselves - for logins, MFA, CAPTCHAs, or anything you should not do unattended. Tell the user what to do there, then wait.',
-    inputSchema: { ...identity, reason: z.string() },
+      'Get a URL where the user can see and control the computer themselves - for logins, MFA, CAPTCHAs, or anything you should not do unattended. Tell the user what to do there, then wait. The URL works only for this computer, expires (default 30 minutes), is the only live one for it, and stops when the computer stops or is finished. While it is open the computer will not be retired. When the user is done, call computer_takeover_end.',
+    inputSchema: { ...identity, reason: z.string(), minutes: z.number().int().min(1).max(240).optional() },
   },
-  safe(async (a) =>
-    on(a, async (vm, c) => {
-      // A person at the viewer must not have the computer retired under them; the lease lapses after 30 minutes unless renewed.
-      svc.ledger.holdActivity({ computer_id: c.id, kind: 'takeover', holder: actorName(caller(a)), note: a.reason.slice(0, 120), ttlMs: 30 * 60_000 })
-      return text(`Ask the user to open ${await vm.t.viewerUrl()}\nReason: ${a.reason}`)
-    }),
-  ),
+  safe(async (a) => {
+    const t = await svc.takeover(caller(a), a.computer, a.reason, { minutes: a.minutes })
+    touchIdle(caller(a), svc.resolve(caller(a), a.computer))
+    return text(`Ask the user to open ${t.url}\nReason: ${a.reason}\nViewer ${t.viewer.id}, valid until ${new Date(t.viewer.expires_at!).toISOString()}${t.viewer.revocable ? '' : ' (this backend cannot cut the URL itself; the computer stays protected from retirement until then)'}`)
+  }),
+)
+
+server.registerTool(
+  'computer_takeover_end',
+  {
+    title: 'End a takeover',
+    description: 'The user is done at the viewer: revoke the takeover URL now so the computer can be finished or stopped. Without a viewer id it ends this computer\'s live takeover URLs.',
+    inputSchema: { ...identity, viewer: z.string().optional() },
+  },
+  safe(async (a) => {
+    const who = caller(a)
+    const c = svc.resolve(who, a.computer)
+    const ids = a.viewer ? [a.viewer] : svc.listViewers(who).filter((v) => v.computer_id === c.id).map((v) => v.id)
+    const ended = ids.filter((id) => svc.revokeViewer(who, id))
+    svc.ledger.dropActivity(c.id, 'takeover', actorName(who))
+    return text(ended.length ? `ended ${ended.join(', ')}` : 'no live takeover URL for this computer')
+  }),
 )
 
 const shutdown = () => {

@@ -27,7 +27,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { Backend, BackendStatus, BackupResult, Created, Inspected, Transport, VmOpts } from './types'
 import { driverKey } from './keys'
-import { parseVncUrl, vncViewer, type VncTarget } from './viewer'
+import { asGrant, parseVncUrl, vncViewer, type VncTarget } from './viewer'
 import { checkSpace, cloneFile } from '../backup'
 import { admitArgv, lowerPriority, vmPids } from '../bouncer'
 
@@ -310,10 +310,14 @@ export class LumeDirectTransport implements Transport {
 
   /** Where a human can see and drive the desktop: Lume's VNC server behind the shared noVNC viewer. */
   async viewerUrl() {
+    return (await this.viewer()).url
+  }
+
+  async viewer(opts: { ttlMs?: number } = {}) {
     const vm = await getVm(bareName(this.id))
     const t = parseVncUrl(vm?.vncUrl)
     if (!t) throw new Error(`${this.id} reports no VNC endpoint (is it running?)`)
-    return vncViewer().open(t, this.id)
+    return asGrant(await vncViewer().open(t, this.id, opts))
   }
 }
 

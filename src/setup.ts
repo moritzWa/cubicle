@@ -7,6 +7,7 @@ import { LumeBackend } from './backend/lume'
 import { LumeDirectBackend } from './backend/lume-direct'
 import { FakeBackend } from './backend/fake'
 import { QemuBackend } from './backend/qemu'
+import { novncViewer, setVncViewer } from './backend/viewer'
 import type { Backend } from './backend/types'
 
 /**
@@ -14,6 +15,7 @@ import type { Backend } from './backend/types'
  * CUBICLE_BACKEND=e2b; cloud offloading is deferred. "fake" is for tests.
  */
 export function makeService(ledger = new Ledger()) {
+  setVncViewer(novncViewer) // Mac takeover goes through the same noVNC proxy as the Linux computers
   const backends: Record<string, Backend> = { 'cua-qemu': new CuaBackend(), 'cua-lume': new LumeBackend(), 'lume-direct': new LumeDirectBackend(), e2b: new E2bBackend() }
   backends.qemu = new QemuBackend() // direct QEMU/HVF, no Cua; opt-in with CUBICLE_BACKEND=qemu (docs/backend-qemu.md)
   if (process.env.CUBICLE_BACKEND === 'fake') backends.fake = new FakeBackend()

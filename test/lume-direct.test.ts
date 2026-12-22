@@ -338,6 +338,34 @@ describe('LumeDirectBackend against a fake lume, ssh and lume serve', () => {
       expect(await t.viewerUrl()).toBe('https://viewer.example/x')
       expect(seen).toEqual([{ t: { host: '127.0.0.1', port: 5901, password: 'pass-word' }, label: 'office' }])
     })
+
+    test('with the noVNC proxy wired in (setVncViewer(novncViewer)) the Mac gets a revocable, expiring loopback URL; the VNC password stays out of the path and query', async () => {
+      const echo = Bun.listen({ hostname: '127.0.0.1', port: 0, socket: { data(s, d) { s.write(d) }, open() {}, close() {}, error() {} } })
+      process.env.FAKE_LUME_VNC_PORT = String(echo.port)
+      process.env.CUBICLE_VIEWER_DIR = join(root, 'viewer')
+      mkdirSync(join(root, 'viewer', 'noVNC-1.7.0'), { recursive: true })
+      writeFileSync(join(root, 'viewer', 'noVNC-1.7.0', 'vnc.html'), '<html>novnc</html>')
+      const { novncViewer } = await import('../src/backend/viewer')
+      setVncViewer(novncViewer)
+      try {
+        const g = await t.viewer!({ ttlMs: 60_000 })
+        const u = new URL(g.url)
+        expect(u.hostname).toBe('127.0.0.1')
+        expect(u.hash).toBe('#password=pass-word')
+        expect(u.pathname + u.search).not.toContain('pass-word')
+        expect(g.expiresAt).toBeGreaterThan(Date.now())
+        expect((await fetch(`http://127.0.0.1:${u.port}${u.pathname}`)).status).toBe(200)
+        g.revoke()
+        expect((await fetch(`http://127.0.0.1:${u.port}${u.pathname}`).catch(() => ({ status: 0 }))).status).not.toBe(200)
+        expect(await t.viewerUrl()).toContain('/vnc.html')
+      } finally {
+        const { closeAllViewers } = await import('../src/backend/qemu-viewer')
+        closeAllViewers()
+        delete process.env.FAKE_LUME_VNC_PORT
+        echo.stop(true)
+        setVncViewer({ open: async () => { throw new Error('no takeover viewer is wired in') } })
+      }
+    })
   })
 
   describe('transport with a Cubicle key (plain ssh)', () => {

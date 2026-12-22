@@ -11,7 +11,7 @@ case "$cmd" in
     banner
     if [ "$name" != office ] && [ "$name" != linuxy ]; then echo "Virtual machine not found: $name" >&2; exit 1; fi
     case "$ST" in
-      running) printf '[\n  {"name":"office","status":"running","ipAddress":"192.168.64.9","vncUrl":"vnc://:pass-word@127.0.0.1:5901","os":"macOS"}\n]\n' ;;
+      running) printf '[\n  {"name":"office","status":"running","ipAddress":"192.168.64.9","vncUrl":"vnc://:pass-word@127.0.0.1:%s","os":"macOS"}\n]\n' "${FAKE_LUME_VNC_PORT:-5901}" ;;
       weird) printf '[{"name":"office","status":"provisioning"}]\n' ;;
       *) printf '[{"name":"office","status":"stopped","ipAddress":null,"vncUrl":null,"savedState":true}]\n' ;;
     esac ;;

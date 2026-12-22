@@ -15,6 +15,7 @@ import { actorName, opencodeSessionInfo, type Caller } from './identity'
 import { ComputerUnavailable, type Backend, type Transport } from './backend/types'
 import { Vm } from './vm'
 import { rawLeases, sessionOf, type RawLease } from './signals'
+import { ViewerRegistry, type ViewerRecord } from './viewers'
 import { backupRoot } from './paths'
 import {
   BrowserWontClose, WORK_DIR, archiveRoot, checkBundle, checkProfileDbs, closeBrowsers, closeProfileBrowsers, exportProfiles, findProfiles, guestHasFiles, identityRoot,
@@ -99,6 +100,8 @@ export type ServiceOpts = {
 }
 
 export const DAY_MS = 86_400_000
+export const DEFAULT_TAKEOVER_MIN = 30
+export const MAX_TAKEOVER_MIN = 240
 
 /**
  * The default migration hold check. A computer made from an identity or project
@@ -124,6 +127,8 @@ const NAME = /^[a-zA-Z0-9][a-zA-Z0-9 ._-]{0,47}$/
 export class Cubicle {
   readonly locks: ComputerLocks
   private transports = new Map<string, Transport>()
+  /** Takeover URLs in force: owned by the agent they were issued to, expiring, revocable, ended with the computer. */
+  readonly viewers = new ViewerRegistry(() => this.now())
 
   constructor(
     readonly ledger: Ledger,
@@ -482,6 +487,7 @@ export class Cubicle {
       if (cur.state === 'archived') return
       const backend = this.backend(cur)
       const suspend = opts.sleep && backend.suspend
+      this.viewers.revokeComputer(c.id)
       if (cur.cua_id) await (suspend ? backend.suspend!(cur.cua_id, { adopted: cur.adopted }) : backend.stop(cur.cua_id, { adopted: cur.adopted }))
       this.transports.delete(c.id)
       this.ledger.updateComputer(c.id, { state: 'stopped' })
@@ -546,6 +552,7 @@ export class Cubicle {
         this.ledger.log('cubicle', c.id, 'archive_failed', String((e as any)?.message ?? e).slice(0, 500))
         throw e
       }
+      this.viewers.revokeComputer(c.id)
       await backend.destroy(cur.cua_id)
       this.transports.delete(c.id)
       this.ledger.updateComputer(c.id, { state: 'archived', disk_paths: [], cua_id: null, cua_uid: null })
@@ -597,6 +604,7 @@ export class Cubicle {
       throw new Error(`erase deletes ${c.name} (${c.id}) and its disk for good; repeat its id or name to confirm`)
     await this.locks.run(c.id, async () => {
       this.recheck(caller, c)
+      this.viewers.revokeComputer(c.id)
       if (c.cua_id) await this.backend(c).destroy(c.cua_id, { adopted: c.adopted })
       this.transports.delete(c.id)
       this.ledger.updateComputer(c.id, { state: 'erased', disk_paths: [] })
@@ -920,6 +928,7 @@ export class Cubicle {
     if (st.status === 'unreachable') throw new Error(`cannot reach the VM host to delete ${c.cua_id}: ${st.detail}`)
     if (c.cua_uid && st.uid && st.uid !== c.cua_uid) throw new Error(`a different VM now carries the name ${c.cua_id}; refusing to delete it`)
     this.assertNotHeld(c, 'deletion')
+    this.viewers.revokeComputer(c.id)
     await backend.destroy(c.cua_id, { adopted: false })
   }
 
@@ -1058,6 +1067,50 @@ export class Cubicle {
       }
     }
     return { discarded, orphans }
+  }
+
+  /**
+   * A takeover URL for a person to drive the computer. Only for a computer the caller owns (or holds the
+   * claim on): anyone else gets the same "no such computer" as for one that does not exist. The URL expires
+   * after minutes (default 30, at most 240), is the only one for the computer (a new one ends the old), is
+   * revocable (revokeViewer), and ends when the computer stops, is erased, archived or retired. While it
+   * is open, a takeover activity lease with the same expiry keeps finish and the sweep from retiring the
+   * computer under the person; ending the viewer ends the lease.
+   */
+  async takeover(caller: Caller, ref: string | undefined, reason: string, opts: { minutes?: number } = {}): Promise<{ viewer: ViewerRecord; url: string }> {
+    const minutes = Math.min(MAX_TAKEOVER_MIN, Math.max(1, Math.floor(opts.minutes ?? Number(process.env.CUBICLE_TAKEOVER_MINUTES ?? DEFAULT_TAKEOVER_MIN))))
+    return this.use(caller, ref, async (vm, c) => {
+      const holder = actorName(caller)
+      const ttlMs = minutes * 60_000
+      // one live URL per computer: a new one ends the previous
+      this.viewers.revokeComputer(c.id)
+      const g = vm.t.viewer ? await vm.t.viewer({ ttlMs }) : { url: await vm.t.viewerUrl(), expiresAt: null, revoke() {} }
+      const expires = g.expiresAt ?? this.now() + ttlMs
+      this.ledger.holdActivity({ computer_id: c.id, kind: 'takeover', holder, note: reason.slice(0, 120), ttlMs: Math.max(1000, expires - this.now()) })
+      const viewer = this.viewers.add({
+        computer_id: c.id, holder, reason: reason.slice(0, 120), expires_at: expires, revocable: !!vm.t.viewer,
+        stop: () => g.revoke(),
+        onEnd: () => this.ledger.dropActivity(c.id, 'takeover', holder),
+      })
+      this.ledger.log(holder, c.id, 'takeover_url', `${viewer.id} until ${new Date(expires).toISOString()}: ${reason.slice(0, 120)}`)
+      return { viewer, url: g.url }
+    })
+  }
+
+  /** End a takeover URL now, and with it the takeover lease. Only the agent it was issued to, or the admin. */
+  revokeViewer(caller: Caller, id: string): boolean {
+    const v = this.viewers.get(id)
+    if (!v) return false
+    const c = this.ledger.computer(v.computer_id)
+    if (caller.kind === 'agent' && (!c || v.holder !== actorName(caller) || (c.owner !== caller.agentId && c.owner !== SHARED))) return false
+    const ok = this.viewers.revoke(id)
+    if (ok) this.ledger.log(actorName(caller), v.computer_id, 'takeover_revoked', id)
+    return ok
+  }
+
+  /** The live takeover URLs the caller may see: its own, or all for the admin. Never the URL itself. */
+  listViewers(caller: Caller): ViewerRecord[] {
+    return this.viewers.list().filter((v) => caller.kind === 'admin' || v.holder === actorName(caller))
   }
 
   /** Record that a person is at the viewer, or a computation must keep running, so the computer is not retired under them. */

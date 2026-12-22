@@ -19,6 +19,7 @@
 import { existsSync, mkdirSync, renameSync, rmSync, statSync } from 'node:fs'
 import { join, normalize, sep } from 'node:path'
 import { randomBytes, timingSafeEqual } from 'node:crypto'
+import net from 'node:net'
 import { cubicleHome } from '../paths'
 import type { QemuTransport } from './qemu'
 
@@ -56,13 +57,61 @@ export async function ensureNoVnc(): Promise<string> {
   return dir
 }
 
-type Grant = { name: string; transport: QemuTransport; issued: number; last: number; tunnels: Set<Bun.Subprocess<any, any, any>> }
+/** A byte pipe to a VNC server: the SSH tunnel of a Linux computer (a subprocess) or a TCP socket on this Mac (see tcpPipe). */
+export type VncPipe = {
+  stdin: { write(chunk: Uint8Array | Buffer): unknown; flush(): unknown }
+  stdout: AsyncIterable<Uint8Array>
+  kill(): void
+  exited: Promise<unknown>
+}
+
+/** A TCP connection to a VNC server on this Mac (Lume's), in the shape of a subprocess pipe. */
+export function tcpPipe(host: string, port: number): VncPipe {
+  const sock = net.connect({ host, port })
+  sock.setNoDelay(true)
+  const chunks: Uint8Array[] = []
+  let wake: (() => void) | null = null
+  let done = false
+  const end = () => {
+    done = true
+    wake?.()
+  }
+  sock.on('data', (b: Buffer) => {
+    chunks.push(new Uint8Array(b))
+    wake?.()
+  })
+  sock.on('error', end)
+  sock.on('close', end)
+  return {
+    stdin: { write: (c) => sock.write(c), flush: () => {} },
+    stdout: {
+      async *[Symbol.asyncIterator]() {
+        for (;;) {
+          while (chunks.length) yield chunks.shift()!
+          if (done) return
+          await new Promise<void>((r) => (wake = r))
+        }
+      },
+    },
+    kill: () => sock.destroy(),
+    exited: new Promise((r) => sock.once('close', r)),
+  }
+}
+
+type Grant = {
+  name: string
+  dial: () => VncPipe
+  issued: number
+  last: number
+  expires: number
+  tunnels: Set<VncPipe>
+}
 const grants = new Map<string, Grant>()
 let server: Bun.Server<{ token: string }> | null = null
 let sweeper: ReturnType<typeof setInterval> | null = null
 let root = ''
 
-const alive = (g: Grant, now = Date.now()) => now - g.last < IDLE_MS() && now - g.issued < MAX_MS()
+const alive = (g: Grant, now = Date.now()) => now - g.last < IDLE_MS() && now - g.issued < MAX_MS() && now < g.expires
 
 function lookup(token: string): Grant | null {
   for (const [t, g] of grants) {
@@ -131,7 +180,7 @@ async function ensureServer() {
       open(ws) {
         const g = lookup(ws.data.token)
         if (!g) return ws.close(1008, 'token expired')
-        const p = g.transport.tunnel('127.0.0.1', GUEST_VNC_PORT)
+        const p = g.dial()
         g.tunnels.add(p)
         ;(ws as any).tunnel = p
         ;(async () => {
@@ -154,7 +203,7 @@ async function ensureServer() {
       },
       message(ws, data) {
         const g = lookup(ws.data.token)
-        const p = (ws as any).tunnel as Bun.Subprocess<'pipe', any, any> | undefined
+        const p = (ws as any).tunnel as VncPipe | undefined
         if (!g || !p) return ws.close(1008, 'token expired')
         g.last = Date.now()
         p.stdin.write(typeof data === 'string' ? Buffer.from(data) : data)
@@ -175,15 +224,43 @@ async function ensureServer() {
   return server
 }
 
-/** One takeover URL for this computer. The first call starts the loopback server. */
-export async function viewerFor(t: QemuTransport): Promise<string> {
+export type ViewerOpts = {
+  /** How long the URL works at most. Default: the idle/maximum limits above only. */
+  ttlMs?: number
+  /** Added after "#": noVNC reads it in the browser and never sends it to the server (the VNC password of a Mac). */
+  fragment?: Record<string, string>
+}
+export type ViewerHandle = { url: string; expiresAt: number; revoke(): void }
+
+/** One takeover URL for the VNC server that dial() reaches. The first call starts the loopback server. */
+export async function grantViewer(name: string, dial: () => VncPipe, o: ViewerOpts = {}): Promise<ViewerHandle> {
   const srv = await ensureServer()
   const token = randomBytes(16).toString('base64url')
   const now = Date.now()
-  grants.set(token, { name: t.id, transport: t, issued: now, last: now, tunnels: new Set() })
+  const expires = now + Math.min(MAX_MS(), o.ttlMs && o.ttlMs > 0 ? o.ttlMs : MAX_MS())
+  grants.set(token, { name, dial, issued: now, last: now, expires, tunnels: new Set() })
   const q = new URLSearchParams({ autoconnect: '1', resize: 'remote', reconnect: '1', reconnect_delay: '1000', path: 'websockify' })
-  return `http://127.0.0.1:${srv.port}/v/${token}/vnc.html?${q}`
+  const frag = o.fragment ? `#${new URLSearchParams(o.fragment)}` : ''
+  return {
+    url: `http://127.0.0.1:${srv.port}/v/${token}/vnc.html?${q}${frag}`,
+    expiresAt: expires,
+    revoke: () => {
+      dropGrant(token)
+      maybeStop()
+    },
+  }
 }
+
+/** One takeover URL for this Linux computer (VNC over its SSH connection). */
+export async function viewerFor(t: QemuTransport, o: ViewerOpts = {}): Promise<string> {
+  return (await grantViewer(t.id, () => t.tunnel('127.0.0.1', GUEST_VNC_PORT), o)).url
+}
+
+/** A revocable, expiring takeover URL for this Linux computer. */
+export const viewerGrantFor = (t: QemuTransport, o: ViewerOpts = {}) => grantViewer(t.id, () => t.tunnel('127.0.0.1', GUEST_VNC_PORT), o)
+
+/** The loopback address and port the proxy listens on, for tests and the doctor. */
+export const viewerAddress = () => (server ? { hostname: server.hostname, port: server.port } : null)
 
 /** Revoke every URL of one computer (stop, erase, ownership change). */
 export function closeViewer(name: string) {

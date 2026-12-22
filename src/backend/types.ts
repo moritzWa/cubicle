@@ -1,5 +1,14 @@
 /** What the computer service needs from a place that runs computers. */
 
+/** A takeover URL a person opens in a browser: scoped to one computer, expiring, revocable. */
+export type ViewerGrant = {
+  url: string
+  /** Epoch ms after which the URL stops working, or null when the backend cannot say. */
+  expiresAt: number | null
+  /** Stop the URL (and any open session on it) now. A no-op where the backend cannot revoke. */
+  revoke(): void
+}
+
 /** A live connection to one running computer. */
 export interface Transport {
   readonly id: string
@@ -15,6 +24,8 @@ export interface Transport {
   screenshot(): Promise<Uint8Array>
   /** URL where a human can see and drive the desktop. */
   viewerUrl(): Promise<string>
+  /** Like viewerUrl, but expiring and revocable; the service layer uses it when the transport has it. */
+  viewer?(opts?: { ttlMs?: number }): Promise<ViewerGrant>
   /** Public HTTPS host that reaches this port inside the computer (cloud sandboxes only). */
   publicHost?(port: number): string
   /** Desktop input for computers without X (macOS); the Linux computers use xdotool over sh(). */
