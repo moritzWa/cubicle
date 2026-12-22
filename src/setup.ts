@@ -4,6 +4,7 @@ import { Cubicle } from './service'
 import { CuaBackend, cuaPrefix } from './backend/cua'
 import { E2bBackend } from './backend/e2b'
 import { LumeBackend } from './backend/lume'
+import { LumeDirectBackend } from './backend/lume-direct'
 import { FakeBackend } from './backend/fake'
 import type { Backend } from './backend/types'
 
@@ -12,7 +13,7 @@ import type { Backend } from './backend/types'
  * CUBICLE_BACKEND=e2b; cloud offloading is deferred. "fake" is for tests.
  */
 export function makeService(ledger = new Ledger()) {
-  const backends: Record<string, Backend> = { 'cua-qemu': new CuaBackend(), 'cua-lume': new LumeBackend(), e2b: new E2bBackend() }
+  const backends: Record<string, Backend> = { 'cua-qemu': new CuaBackend(), 'cua-lume': new LumeBackend(), 'lume-direct': new LumeDirectBackend(), e2b: new E2bBackend() }
   if (process.env.CUBICLE_BACKEND === 'fake') backends.fake = new FakeBackend()
   return new Cubicle(ledger, backends, { defaultBackend: process.env.CUBICLE_BACKEND ?? 'cua-qemu', prefix: cuaPrefix() })
 }

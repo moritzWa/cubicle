@@ -52,7 +52,7 @@ cubicle share <computer> [--holder <agent>]       every agent can see and claim 
 cubicle release <computer>             end whoever's claim on a shared computer
 cubicle erase <computer> --confirm <computer>     delete the VM and its disk (backups stay)
 cubicle recreate <computer> --confirm <computer>  new VM, same disk (backup, erase, restore)
-cubicle adopt <cua-id> --name <name> [--profile <guest path>] [--profile-name <n>] [--sites a,b] [--owner <agent>] [--backend cua-qemu|cua-lume]
+cubicle adopt <cua-id> --name <name> [--profile <guest path>] [--profile-name <n>] [--sites a,b] [--owner <agent>] [--backend cua-qemu|cua-lume|lume-direct]
                                        register an existing VM as it is (a Lume macOS VM is detected
                                        and never deleted by Cubicle); shared (agents claim it
                                        one at a time) unless --owner; erase/recreate then need

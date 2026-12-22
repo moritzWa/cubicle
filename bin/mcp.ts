@@ -70,9 +70,11 @@ const MAC_NO_BROWSER =
   'is a macOS computer: the browser tools (computer_browser, computer_page, computer_navigate, computer_paste) work on the Linux computers only. ' +
   'On a Mac use computer_shell (e.g. open -a Safari https://...), computer_screenshot, computer_click, computer_type and computer_key.'
 
+const isMac = (backend: string) => backend === 'cua-lume' || backend === 'lume-direct'
+
 const withBrowser = <T>(a: Ids, fn: (vm: Vm, c: Computer) => Promise<T>) =>
   on(a, async (vm, c) => {
-    if (c.backend === 'cua-lume') throw new Error(`${c.name} ${MAC_NO_BROWSER}`)
+    if (isMac(c.backend)) throw new Error(`${c.name} ${MAC_NO_BROWSER}`)
     const path = await ensureBrowser(vm, c)
     const profile = vm.browserProfile!
     if (!c.profiles.some((p) => p.name === profile)) svc.noteProfile(caller(a), c.id, profile, { path })
@@ -194,7 +196,7 @@ server.registerTool(
   },
   safe(async (a) =>
     on(a, async (vm, c) => {
-      if (c.backend === 'cua-lume') throw new Error(`${c.name} ${MAC_NO_BROWSER}`)
+      if (isMac(c.backend)) throw new Error(`${c.name} ${MAC_NO_BROWSER}`)
       checkProfileName(a.profile)
       const path = await ensureBrowser(vm, c, a.profile, a.url)
       svc.noteProfile(caller(a), c.id, a.profile, { path })

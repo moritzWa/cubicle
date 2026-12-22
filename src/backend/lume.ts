@@ -18,44 +18,13 @@ import { join } from 'node:path'
 import type { BackendStatus, BackupResult, Created, Inspected, Transport, VmOpts } from './types'
 import { CuaBackend, CuaTransport, bare, cuaJson, cuaUid, run, sandboxRecord } from './cua'
 import { checkSpace, cloneFile } from '../backup'
+import { keyPress } from './keys'
+
+export { keyPress }
 
 export const lumeHome = () => process.env.CUBICLE_LUME_HOME ?? `${process.env.HOME}/.lume`
 
 export const isLume = (handle: string) => sandboxRecord(handle)?.runtime_type === 'lume'
-
-const MODS: Record<string, string> = {
-  ctrl: 'KEY_CONTROL', control: 'KEY_CONTROL', shift: 'KEY_SHIFT', alt: 'KEY_ALT', option: 'KEY_ALT', opt: 'KEY_ALT',
-  cmd: 'KEY_META', command: 'KEY_META', meta: 'KEY_META', super: 'KEY_META', win: 'KEY_META', fn: 'KEY_FN',
-}
-const NAMED: Record<string, string> = {
-  return: 'KEY_ENTER', enter: 'KEY_ENTER', kp_enter: 'KEY_NUMPAD_ENTER', tab: 'KEY_TAB', escape: 'KEY_ESCAPE', esc: 'KEY_ESCAPE',
-  space: 'KEY_SPACE', backspace: 'KEY_BACKSPACE', delete: 'KEY_DELETE', del: 'KEY_DELETE', insert: 'KEY_INSERT',
-  home: 'KEY_HOME', end: 'KEY_END', pageup: 'KEY_PAGE_UP', page_up: 'KEY_PAGE_UP', prior: 'KEY_PAGE_UP',
-  pagedown: 'KEY_PAGE_DOWN', page_down: 'KEY_PAGE_DOWN', next: 'KEY_PAGE_DOWN', up: 'KEY_ARROW_UP', down: 'KEY_ARROW_DOWN',
-  left: 'KEY_ARROW_LEFT', right: 'KEY_ARROW_RIGHT', minus: 'KEY_MINUS', equal: 'KEY_EQUAL', comma: 'KEY_COMMA',
-  period: 'KEY_PERIOD', slash: 'KEY_SLASH', backslash: 'KEY_BACKSLASH', semicolon: 'KEY_SEMICOLON', quote: 'KEY_QUOTE',
-  apostrophe: 'KEY_QUOTE', grave: 'KEY_BACKQUOTE', backquote: 'KEY_BACKQUOTE', bracketleft: 'KEY_BRACKET_LEFT', bracketright: 'KEY_BRACKET_RIGHT',
-  '-': 'KEY_MINUS', '=': 'KEY_EQUAL', ',': 'KEY_COMMA', '.': 'KEY_PERIOD', '/': 'KEY_SLASH', ';': 'KEY_SEMICOLON', "'": 'KEY_QUOTE', '`': 'KEY_BACKQUOTE', '[': 'KEY_BRACKET_LEFT', ']': 'KEY_BRACKET_RIGHT', '\\': 'KEY_BACKSLASH',
-}
-
-/** "ctrl+l", "Return", "cmd+shift+4" (xdotool-style names, as the Linux computers take) to a cua-spacesd key press. */
-export function keyPress(chord: string) {
-  const parts = chord.split('+').map((s) => s.trim()).filter(Boolean)
-  if (chord.endsWith('++')) parts.push('+')
-  const main = parts.pop()
-  if (!main) throw new Error(`no key in "${chord}"`)
-  const modifiers = parts.map((m) => MODS[m.toLowerCase()] ?? (() => { throw new Error(`unknown modifier "${m}" in "${chord}"`) })())
-  const k = main.toLowerCase()
-  let key: Record<string, string>
-  if (NAMED[k]) key = { named: NAMED[k]! }
-  else if (MODS[k]) key = { named: MODS[k]! }
-  else if (/^f([1-9]|1\d|2[0-4])$/.test(k)) key = { named: `KEY_${k.toUpperCase()}` }
-  else if (/^[a-z]$/.test(k)) key = { named: `KEY_${k.toUpperCase()}` }
-  else if (/^[0-9]$/.test(k)) key = { named: `KEY_DIGIT_${k}` }
-  else if ([...main].length === 1) key = { character: main }
-  else throw new Error(`unknown key "${main}"`)
-  return { press: modifiers.length ? { key, modifiers } : { key } }
-}
 
 /** A running macOS VM: shell through cua sandbox exec, desktop input through its cua-spacesd. */
 export class LumeTransport extends CuaTransport implements Transport {

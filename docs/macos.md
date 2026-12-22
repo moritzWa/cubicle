@@ -38,3 +38,93 @@ Virtualization) the same way it manages its Linux VMs, with these limits in v1:
   environment, never on a command line. The browser tools (`computer_browser`,
   `computer_page`, `computer_navigate`, `computer_paste`) are Linux-only and
   say so; on a Mac open apps and URLs with `computer_shell` (`open -a Safari URL`).
+
+## Direct Lume backend (`lume-direct`)
+
+A second macOS backend that needs no Cua Spaces app, no `cua` CLI, no
+`~/.cua` records and no cua-spacesd in the guest. The Cua-based backend
+(`cua-lume`, above) stays as the rollback path; nothing switches by itself.
+Adopt a VM onto it explicitly with `cubicle adopt <vm> --backend lume-direct`
+(or set `CUBICLE_LUME_DIRECT=1` so adopt picks it for macOS bundles), or move an
+already adopted Mac with the gated cutover below.
+
+What it uses, and its licence (checked against upstream legal/LICENSING.md on
+Dec 22: Lume and Cua Driver are MIT; Spaces, cua-spacesd and the viewer crates
+are FSL and are not used):
+
+| Job | How |
+| --- | --- |
+| Status, identity | `lume get <vm> --format json`; identity is a hash of the bundle's `config.json` machineIdentifier and macAddress (`lume:<24 hex>`), not Cua's record |
+| Start | `lume run <vm> --display none --detach`, or `POST /lume/vms/<vm>/run` on a reachable `lume serve` (`CUBICLE_LUME_URL`, default `http://127.0.0.1:7777`; `CUBICLE_LUME_START=cli` forces the CLI). A saved state resumes. The boot waits on agent-bouncer, then for an IP and an ssh answer (6 minutes) |
+| Stop | `sync` in the guest, then `lume stop <vm> --timeout 60` (`--force` after 90 s) |
+| Sleep | `POST /lume/vms/<vm>/suspend`. Lume can only suspend a VM that its own server process runs, so start goes through `lume serve` whenever one answers; a VM started with `lume run --detach` falls back to a plain stop |
+| Shell, files | `lume ssh <vm> -- bash -c ...` and `lume cp` (user `lume`, Lume's own password handling), or plain ssh with a Cubicle key when `CUBICLE_LUME_SSH_KEY` is set (BatchMode, no host-key prompts for the NAT address; `CUBICLE_LUME_SSH_USER`, `CUBICLE_SSH_BIN`). Typed text, clipboard text and file contents never go on a command line |
+| Screenshot, click, drag, type, key | the guest's Cua Driver: `cua-driver call get_desktop_state`, `click`, `drag`, `type_text`, `press_key`, `hotkey`, all with `scope: "desktop"`, over that ssh. Chords use the same names as on Linux (`cmd+space`, `Return`); a lone character such as `@` is typed as text |
+| Backup | the same APFS clone of the bundle as above; the manifest carries the Lume identity |
+| Viewer | Lume's VNC server (see below) behind a `VncViewer` |
+| Binary | `CUBICLE_LUME_BIN`, else `lume` on PATH, else the newest `~/.cua/runtimes/lume/*/lume` (only the binary is taken from there) |
+
+Never created, restored or deleted, as before: only adopted VMs are touched,
+and `create`, `restore`, `destroy` refuse.
+
+### Guest setup (checked, never done silently)
+
+The guest needs Remote Login (`lume` user, password `lume` on Cua's images),
+and the **standalone** Cua Driver, because the images' cua-spacesd is not used.
+`cua-driver permissions status --json` in the guest must report
+`accessibility: true` and `screen_recording: true`
+(`transport.driverStatus()` does this). If `~/.local/bin/cua-driver` is missing
+in the guest, install it from the guest's own desktop (the grants are
+interactive and must be done there, not over ssh):
+
+1. `/bin/bash -c "$(curl -fsSL https://cua.ai/driver/install.sh)"`
+2. `~/.local/bin/cua-driver permissions grant`, then approve Accessibility and Screen Recording for CuaDriver.
+3. `cua-driver list_apps '{}'` and `cua-driver call get_desktop_state '{}'`: approve "controlling System Events" and Tahoe's direct screen-capture prompt. Rerun both until they finish with no prompt.
+4. `cua-driver permissions status --json` shows `source.attribution: "driver-daemon"`.
+
+The remote path is the one Cua documents (vms-and-remote guide: guest daemon,
+host drives it over ssh, the guest app keeps its permission identity). Optional:
+copy a Cubicle public key into the guest's `~/.ssh/authorized_keys` and set
+`CUBICLE_LUME_SSH_KEY` so file transfer and streaming use plain ssh.
+
+### Viewer and clipboard
+
+Lume's VNC server is Apple's Virtualization framework VNC server
+(`_VZVNCServer`) with VNC password authentication; Lume starts it on every
+run (`--vnc enabled`, random passphrase, auto port) and reports
+`vnc://:<passphrase>@127.0.0.1:<port>` in `lume get`. Cubicle passes no
+password on any command line: it reads the one Lume made. VNC authentication
+only uses the first 8 characters of the password and the server's bind address is
+not documented, so never expose the port: the takeover viewer must be a
+short-lived proxy on this Mac that holds the password itself.
+
+`src/backend/viewer.ts` is that seam (`VncViewer`, `setVncViewer`). The noVNC
+proxy is shared with the Linux backend; until it is wired in, takeover on a Mac
+says so instead of returning a raw `vnc://` URL. Clipboard: Lume's own
+clipboard sync (`--clipboard`) is a host-side ssh watcher that mirrors this
+Mac's pasteboard into the guest, so Cubicle does **not** enable it. Whether
+`_VZVNCServer` negotiates RFB cut-text has not been tested against a running
+guest; the fallback that does not depend on it is
+`transport.setClipboard(text)` / `getClipboard()`, which use `pbcopy`/`pbpaste`
+over ssh (the mechanism Lume's own watcher uses).
+
+### What still depends on Cua
+
+- The VM images (`ghcr.io/trycua/macos:26`) are Cua's and still contain cua-spacesd; it is simply unused.
+- The `lume` binary comes from Cua's runtime folder unless one is on PATH; `lume serve` is run today by Cua Spaces (port 7777). Without Spaces, run `lume serve --port 7777` yourself (launchd) if you want suspend.
+- The guest Cua Driver (MIT) and the interactive permission grants.
+- The two shared Macs are still registered as `cua-lume` until the cutover below.
+
+### Cutting over the two shared Macs (gated; not done)
+
+Both are claimed by other sessions, so do each in a window when nobody holds it
+(`cubicle computers`, `~/.claude/scripts/space-lease.py`), one at a time:
+
+1. Check the host: `lume --version` (0.7.x), `lume ls` lists the VM, `lume serve` answers on `CUBICLE_LUME_URL` (start one if Cua Spaces is gone), free disk above the guard.
+2. Claim the Mac through Cubicle and start it (`computer_claim`, any tool call). It resumes from its saved state through the Cua-based backend, so nothing changes yet.
+3. Inspect the guest read-only: `lume ssh <vm> -- ls ~/.local/bin/cua-driver` and `~/.local/bin/cua-driver permissions status --json`. Install and grant per Guest setup if missing, from the guest's own display, then stop (not suspend) the Mac through Cubicle.
+4. Run the real test on that VM in the same window: `CUBICLE_REAL_LUME=1 CUBICLE_REAL_LUME_VM=<vm> bun test test/lume-direct.real.test.ts --timeout 1800000` (screenshot, clipboard, RFB handshake; no clicks, no typing). Fix anything it finds before step 5. It leaves the VM stopped or suspended as it found it.
+5. Dry run the move: `bun bin/lume-direct-cutover.ts <computer name>`. It checks that the Mac is stopped, has no raw-cua holder, and that its ledger identity still matches Cua's own record. Then `--apply` rewrites only the ledger row (backend `lume-direct`, bare VM name, new identity) and writes a rollback file under `~/.cubicle/migrations/`. Pass `--trust-ledger-uid` only if Cua's record is already gone.
+6. Verify through MCP: `computer_screenshot`, `computer_shell` (`sw_vers`), `computer_key`, one stop and one sleep.
+7. Rollback at any point: `bun bin/lume-direct-cutover.ts <computer name> --rollback --apply`.
+8. Only after both Macs ran on `lume-direct` for a while: stop running `lume serve` through Cua Spaces, then uninstall Spaces.
