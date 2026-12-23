@@ -58,7 +58,7 @@ are FSL and are not used):
 | Start | `lume run <vm> --display none --detach`, or `POST /lume/vms/<vm>/run` on a reachable `lume serve` (`CUBICLE_LUME_URL`, default `http://127.0.0.1:7777`; `CUBICLE_LUME_START=cli` forces the CLI). A saved state resumes. The boot waits on agent-bouncer, then for an IP and an ssh answer (6 minutes) |
 | Stop | `sync` in the guest, then `lume stop <vm> --timeout 60` (`--force` after 90 s) |
 | Sleep | `POST /lume/vms/<vm>/suspend`. Lume can only suspend a VM that its own server process runs, so start goes through `lume serve` whenever one answers; a VM started with `lume run --detach` falls back to a plain stop |
-| Shell, files | `lume ssh <vm> -- bash -c ...` and `lume cp` (user `lume`, Lume's own password handling), or plain ssh with a Cubicle key when `CUBICLE_LUME_SSH_KEY` is set (BatchMode, no host-key prompts for the NAT address; `CUBICLE_LUME_SSH_USER`, `CUBICLE_SSH_BIN`). Typed text, clipboard text and file contents never go on a command line |
+| Shell, files | Plain SSH with a managed per-VM Cubicle key, or `CUBICLE_LUME_SSH_KEY`. BatchMode and strict host-key checking use a pinned guest host key and a stable VM alias, not the changing NAT address. Without a key, falls back to `lume ssh` and `lume cp`; `lume cp` failed on the tested guest, so set up the key before acceptance. Typed text, clipboard text and file contents never go on a command line |
 | Screenshot, click, drag, type, key | the guest's Cua Driver: `cua-driver call get_desktop_state`, `click`, `drag`, `type_text`, `press_key`, `hotkey`, all with `scope: "desktop"`, over that ssh. Chords use the same names as on Linux (`cmd+space`, `Return`); a lone character such as `@` is typed as text |
 | Backup | the same APFS clone of the bundle as above; the manifest carries the Lume identity |
 | Viewer | Lume's VNC server (see below) behind a `VncViewer` |
@@ -83,9 +83,22 @@ interactive and must be done there, not over ssh):
 4. `cua-driver permissions status --json` shows `source.attribution: "driver-daemon"`.
 
 The remote path is the one Cua documents (vms-and-remote guide: guest daemon,
-host drives it over ssh, the guest app keeps its permission identity). Optional:
-copy a Cubicle public key into the guest's `~/.ssh/authorized_keys` and set
-`CUBICLE_LUME_SSH_KEY` so file transfer and streaming use plain ssh.
+host drives it over ssh, the guest app keeps its permission identity).
+
+While holding an exclusive Cubicle claim on an already-running adopted shared
+Mac, run `bun bin/lume-ssh-setup.ts <computer name>`. This explicit setup adds
+one public key to the guest, pins its SSH host key through the existing Lume
+connection, and verifies a plain SSH round trip. It never starts, stops or
+switches the backend. The private key, pinned hosts file and immutable VM
+identity binding live under `~/.cubicle/ssh/<name>/`. Reusing that name for a
+different VM fails closed. Existing setup directories are not overwritten.
+
+For a manually supplied `CUBICLE_LUME_SSH_KEY`, supply a pinned
+`CUBICLE_LUME_SSH_KNOWN_HOSTS` file (defaults to `<key>.known_hosts`) containing
+the guest key under alias `cubicle-lume-<vm name>`. Missing pins refuse the
+connection. `CUBICLE_LUME_SSH_USER` and `CUBICLE_SSH_BIN` remain configurable.
+Desktop mouse operations use foreground delivery inside the isolated guest;
+typed arguments reach Cua Driver over stdin, not process arguments.
 
 ### Viewer and clipboard
 
@@ -99,14 +112,38 @@ not documented, so never expose the port: the takeover viewer must be a
 short-lived proxy on this Mac that holds the password itself.
 
 `src/backend/viewer.ts` is that seam (`VncViewer`, `setVncViewer`). The noVNC
-proxy is shared with the Linux backend; until it is wired in, takeover on a Mac
-says so instead of returning a raw `vnc://` URL. Clipboard: Lume's own
+proxy is shared with the Linux backend and is wired into the service. It keeps
+the VNC password on the host and checks the viewer's Host and Origin. Tunnels
+must preserve the viewer port, not rewrite it. Clipboard: Lume's own
 clipboard sync (`--clipboard`) is a host-side ssh watcher that mirrors this
 Mac's pasteboard into the guest, so Cubicle does **not** enable it. Whether
 `_VZVNCServer` negotiates RFB cut-text has not been tested against a running
 guest; the fallback that does not depend on it is
 `transport.setClipboard(text)` / `getClipboard()`, which use `pbcopy`/`pbpaste`
 over ssh (the mechanism Lume's own watcher uses).
+
+### Real acceptance and remaining gate
+
+Direct transport acceptance passed on one existing macOS 26.5.2 guest with
+Lume 0.7.0 and standalone Cua Driver 0.84.1: screenshot, binary file round
+trip, clipboard restoration, native click/drag, select-all, Unicode typing and
+Save. The six gated transport tests passed with `CUBICLE_CUA_BIN=/nonexistent/cua`.
+Accessibility, Screen Recording and direct-capture consent were granted in
+the guest only; host permissions were unchanged.
+
+The gated `test/lume-viewer.integration.test.ts` launches Chromium in a disposable
+QEMU helper, connects to the actual noVNC viewer, checks framebuffer dimensions,
+types into its own TextEdit document through VNC, and verifies the saved file.
+It requires an exclusive claim and
+`CUBICLE_REAL_LUME_VIEWER=1 CUBICLE_REAL_LUME_VM=<vm>`.
+An optional `CUBICLE_REAL_LUME_ARTIFACT` path saves a browser screenshot.
+
+The legacy guest cua-spacesd display can leave Lume VNC showing a stale boot
+frame. This test temporarily boots out that guest service and restores it in
+`finally`; the live desktop and VNC input passed without it. This is not proof
+of viewer coexistence with the legacy service, nor permission to disable it
+permanently. Resolve that display transition and test stop/sleep through MCP
+before shared-Mac cutover. Neither shared Mac has been switched by this test.
 
 ### What still depends on Cua
 

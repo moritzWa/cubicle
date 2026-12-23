@@ -8,7 +8,7 @@ import { test, expect, describe, beforeAll, afterAll, beforeEach } from 'bun:tes
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { LumeDirectBackend, LumeDirectTransport, extractJson, lumeUid } from '../src/backend/lume-direct'
+import { LumeDirectBackend, LumeDirectTransport, extractJson, lumeUid, managedLumeSshKey } from '../src/backend/lume-direct'
 import { driverKey, keyPress } from '../src/backend/keys'
 import { keyPress as legacyKeyPress } from '../src/backend/lume'
 import { parseVncUrl, setVncViewer, type VncTarget } from '../src/backend/viewer'
@@ -59,7 +59,7 @@ describe('LumeDirectBackend against a fake lume, ssh and lume serve', () => {
   const saved: Record<string, string | undefined> = {}
   const ENV = [
     'CUBICLE_LUME_BIN', 'CUBICLE_LUME_HOME', 'CUBICLE_LUME_URL', 'CUBICLE_MIN_FREE_GB', 'CUBICLE_BOUNCER', 'CUBICLE_LUME_POLL_MS',
-    'CUBICLE_CUA_BIN', 'CUBICLE_CUA_STATE_DIR', 'CUBICLE_LUME_SSH_KEY', 'CUBICLE_SSH_BIN', 'CUBICLE_LUME_START', 'CUBICLE_LUME_DIRECT', 'CUBICLE_LUME_SSH_PASSWORD',
+    'CUBICLE_CUA_BIN', 'CUBICLE_CUA_STATE_DIR', 'CUBICLE_LUME_SSH_KEY', 'CUBICLE_SSH_BIN', 'CUBICLE_LUME_START', 'CUBICLE_LUME_DIRECT', 'CUBICLE_LUME_SSH_PASSWORD', 'CUBICLE_LUME_SSH_KNOWN_HOSTS', 'CUBICLE_HOME',
   ]
   const state = () => join(root, 'state')
   const log = () => join(root, 'calls.log')
@@ -92,6 +92,7 @@ describe('LumeDirectBackend against a fake lume, ssh and lume serve', () => {
     process.env.CUBICLE_FAKE_ROOT = root
     process.env.CUBICLE_LUME_BIN = bin
     process.env.CUBICLE_LUME_HOME = home
+    process.env.CUBICLE_HOME = join(root, 'cubicle')
     process.env.CUBICLE_MIN_FREE_GB = '0'
     process.env.CUBICLE_BOUNCER = 'off'
     process.env.CUBICLE_LUME_POLL_MS = '5'
@@ -133,6 +134,7 @@ describe('LumeDirectBackend against a fake lume, ssh and lume serve', () => {
     delete process.env.CUBICLE_LUME_SSH_KEY
     delete process.env.CUBICLE_LUME_START
     delete process.env.CUBICLE_LUME_SSH_PASSWORD
+    delete process.env.CUBICLE_LUME_SSH_KNOWN_HOSTS
   })
 
   const neverCua = () => expect(existsSync(join(root, 'cua-called'))).toBe(false)
@@ -276,8 +278,8 @@ describe('LumeDirectBackend against a fake lume, ssh and lume serve', () => {
       await t.key('Return')
       const g = calls().filter((c) => c.startsWith('guest:'))
       const drv = `'/Users/lume/.local/bin/cua-driver' call`
-      expect(g[0]).toBe(`guest: ${drv} click '{"scope":"desktop","x":10,"y":20}'`)
-      expect(g[1]).toContain(`${drv} drag '{"scope":"desktop","from_x":1,"from_y":2,"to_x":3,"to_y":4}'`)
+      expect(g[0]).toBe(`guest: ${drv} click '{"scope":"desktop","x":10,"y":20,"delivery_mode":"foreground"}'`)
+      expect(g[1]).toContain(`${drv} drag '{"scope":"desktop","from_x":1,"from_y":2,"to_x":3,"to_y":4,"delivery_mode":"foreground"}'`)
       expect(g[2]).toContain(`${drv} hotkey '{"scope":"desktop","keys":["cmd","space"]}'`)
       expect(g[3]).toContain(`${drv} press_key '{"scope":"desktop","key":"return"}'`)
       const png = await t.screenshot()
@@ -295,6 +297,8 @@ describe('LumeDirectBackend against a fake lume, ssh and lume serve', () => {
       const call = c.find((x) => x.includes(' call type_text'))!
       expect(call).toContain('rm -f')
       expect(call).toContain('chmod 600')
+      expect(call).toContain(' < ')
+      expect(call).not.toContain('$(cat')
       await t.key('@')
       expect(calls().filter((x) => !x.startsWith('put ') && x.includes('"text":"@"'))).toEqual([])
     })
@@ -371,6 +375,8 @@ describe('LumeDirectBackend against a fake lume, ssh and lume serve', () => {
   describe('transport with a Cubicle key (plain ssh)', () => {
     test('shell, file write and read use ssh -i with BatchMode to the guest IP, and spawn exists', async () => {
       process.env.CUBICLE_LUME_SSH_KEY = '/keys/cubicle'
+      process.env.CUBICLE_LUME_SSH_KNOWN_HOSTS = join(root, 'known_hosts')
+      writeFileSync(process.env.CUBICLE_LUME_SSH_KNOWN_HOSTS, 'cubicle-lume-office ssh-ed25519 test\n')
       process.env.CUBICLE_SSH_BIN = join(root, 'ssh')
       setState('running')
       const t = await new LumeDirectBackend().connect('office')
@@ -380,11 +386,32 @@ describe('LumeDirectBackend against a fake lume, ssh and lume serve', () => {
       const c = calls()
       expect(c[0]).toContain('-i /keys/cubicle')
       expect(c[0]).toContain('BatchMode=yes')
+      expect(c[0]).toContain('StrictHostKeyChecking=yes')
+      expect(c[0]).toContain('HostKeyAlias=cubicle-lume-office')
       expect(c[0]).toContain('lume@192.168.64.9')
       expect(c.some((x) => x === 'stdin <<payload>>')).toBe(true)
       expect(c.some((x) => x.startsWith('lume cp') || x.startsWith('lume ssh'))).toBe(false)
       expect(typeof t.spawn).toBe('function')
       delete process.env.CUBICLE_SSH_BIN
+    })
+
+    test('key mode refuses a missing pinned host key rather than disabling verification', async () => {
+      process.env.CUBICLE_LUME_SSH_KEY = '/keys/cubicle'
+      process.env.CUBICLE_LUME_SSH_KNOWN_HOSTS = join(root, 'missing-known-hosts')
+      const t = new LumeDirectTransport('office', '/Users/lume', '192.168.64.9')
+      await expect(t.writeFile('/tmp/no.txt', 'payload')).rejects.toThrow('missing pinned SSH host key')
+    })
+
+    test('managed keys are bound to the VM identity, not just its name', () => {
+      const dir = join(process.env.CUBICLE_HOME!, 'ssh', 'office')
+      mkdirSync(dir, { recursive: true })
+      writeFileSync(join(dir, 'id_ed25519'), 'test-key')
+      try {
+        writeFileSync(join(dir, 'binding.json'), JSON.stringify({ uid: 'another-vm' }))
+        expect(() => managedLumeSshKey('office')).toThrow('another VM')
+        writeFileSync(join(dir, 'binding.json'), JSON.stringify({ uid: lumeUid(join(process.env.CUBICLE_LUME_HOME!, 'office')) }))
+        expect(managedLumeSshKey('office')).toBe(join(dir, 'id_ed25519'))
+      } finally { rmSync(dir, { recursive: true }) }
     })
   })
 

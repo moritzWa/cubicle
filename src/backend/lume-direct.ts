@@ -30,6 +30,7 @@ import { driverKey } from './keys'
 import { asGrant, parseVncUrl, vncViewer, type VncTarget } from './viewer'
 import { checkSpace, cloneFile } from '../backup'
 import { admitArgv, lowerPriority, vmPids } from '../bouncer'
+import { cubicleHome } from '../paths'
 
 export const lumeDirectHome = () => process.env.CUBICLE_LUME_HOME ?? `${process.env.HOME}/.lume`
 
@@ -109,6 +110,17 @@ export function lumeUid(dir: string): string | null {
   }
 }
 
+/** A per-VM key installed explicitly by bin/lume-ssh-setup.ts, bound to its immutable identity. */
+export function managedLumeSshKey(name: string): string | null {
+  const dir = join(cubicleHome(), 'ssh', bareName(name))
+  const key = join(dir, 'id_ed25519')
+  if (!existsSync(key)) return null
+  const binding = JSON.parse(readFileSync(join(dir, 'binding.json'), 'utf8'))
+  const uid = lumeUid(join(lumeDirectHome(), bareName(name)))
+  if (!uid || binding.uid !== uid) throw new Error(`managed SSH key for ${name} belongs to another VM; refusing reuse`)
+  return key
+}
+
 function lumeImage(dir: string): string | null {
   try {
     const d = readFileSync(join(dir, '.manifest-digest'), 'utf8').trim()
@@ -139,7 +151,7 @@ class GuestAccess {
   constructor(private readonly name: string, private readonly ip: string | null) {}
 
   private get key() {
-    return process.env.CUBICLE_LUME_SSH_KEY || null
+    return process.env.CUBICLE_LUME_SSH_KEY || managedLumeSshKey(this.name)
   }
   get usesKey() {
     return !!this.key
@@ -150,9 +162,11 @@ class GuestAccess {
 
   private sshBase(): string[] {
     if (!this.ip) throw new Error(`${this.name} has no IP address yet`)
+    const knownHosts = process.env.CUBICLE_LUME_SSH_KNOWN_HOSTS ?? `${this.key}.known_hosts`
+    if (!existsSync(knownHosts)) throw new Error(`missing pinned SSH host key: ${knownHosts}; run bin/lume-ssh-setup.ts before using this VM`)
     return [
       process.env.CUBICLE_SSH_BIN ?? 'ssh', '-i', this.key!, '-o', 'BatchMode=yes', '-o', 'IdentitiesOnly=yes',
-      '-o', 'StrictHostKeyChecking=no', '-o', 'UserKnownHostsFile=/dev/null', '-o', 'LogLevel=ERROR', '-o', 'ConnectTimeout=10',
+      '-o', 'StrictHostKeyChecking=yes', '-o', `UserKnownHostsFile=${knownHosts}`, '-o', `HostKeyAlias=cubicle-lume-${this.name}`, '-o', 'LogLevel=ERROR', '-o', 'ConnectTimeout=10',
       `${this.user}@${this.ip}`,
     ]
   }
@@ -253,7 +267,7 @@ export class LumeDirectTransport implements Transport {
     if (opts.viaFile) {
       file = `/tmp/.cubicle-args-${randomBytes(6).toString("hex")}`
       await this.guest.put(file, new TextEncoder().encode(json))
-      cmd = `chmod 600 ${q(file)}; a=$(cat ${q(file)}); rm -f ${q(file)}; ${q(this.driver)} call ${tool} "$a"`
+      cmd = `chmod 600 ${q(file)}; ${q(this.driver)} call ${tool} < ${q(file)}; c=$?; rm -f ${q(file)}; exit $c`
     } else cmd = `${q(this.driver)} call ${tool} ${q(json)}`
     const r = await this.guest.run(cmd, { stdin: '', timeoutMs: opts.timeoutMs ?? 60_000 })
     const out = (text(r) || r.stderr).trim()
@@ -271,9 +285,10 @@ export class LumeDirectTransport implements Transport {
     }
   }
 
-  click = async (x: number, y: number) => void (await this.tool('click', { scope: 'desktop', x, y }))
+  // The VM has no human at its pointer. Background delivery refuses a desktop point over a background window.
+  click = async (x: number, y: number) => void (await this.tool('click', { scope: 'desktop', x, y, delivery_mode: 'foreground' }))
   drag = async (x1: number, y1: number, x2: number, y2: number) =>
-    void (await this.tool('drag', { scope: 'desktop', from_x: x1, from_y: y1, to_x: x2, to_y: y2 }))
+    void (await this.tool('drag', { scope: 'desktop', from_x: x1, from_y: y1, to_x: x2, to_y: y2, delivery_mode: 'foreground' }))
   typeText = async (text: string) => void (await this.tool('type_text', { scope: 'desktop', text }, { viaFile: true }))
   key = async (chord: string) => {
     const c = driverKey(chord)
