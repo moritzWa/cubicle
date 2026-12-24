@@ -215,6 +215,15 @@ describe('LumeDirectBackend against a fake lume, ssh and lume serve', () => {
     expect(apiHits.filter((h) => h.startsWith('POST'))).toEqual([])
   })
 
+  test('start waits for the login Driver after SSH answers, without invoking Cua', async () => {
+    writeFileSync(join(root, 'driver-starting'), '')
+    await new LumeDirectBackend().start('office')
+    const probes = calls().filter(c => c.startsWith('guest:') && c.includes('call list_apps'))
+    expect(probes).toHaveLength(2)
+    expect(getState()).toBe('running')
+    neverCua()
+  })
+
   test('stop flushes the guest disk, then stops gracefully', async () => {
     setState('running')
     await new LumeDirectBackend().stop('office', ADOPTED)

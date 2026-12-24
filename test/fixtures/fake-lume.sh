@@ -28,6 +28,13 @@ case "$cmd" in
       *'$HOME'*) printf %s /Users/lume ;;
       pbpaste) printf %s guest-clip ;;
       "test -x "*) exit 1 ;;
+      *"call list_apps"*)
+        if [ -f "$ROOT/driver-starting" ]; then
+          rm "$ROOT/driver-starting"
+          echo 'Cua Driver daemon is not running' >&2
+          exit 1
+        fi
+        echo '[]' ;;
       *) echo ok ;;
     esac ;;
   cp)

@@ -447,7 +447,18 @@ export class LumeDirectBackend implements Backend {
       if (vm?.status === 'running' && vm.ipAddress) {
         why = 'its guest never answered over ssh'
         const t = new LumeDirectTransport(name, '/Users/lume', vm.ipAddress)
-        if ((await t.sh('echo up', 15_000)) === 'up') return
+        if ((await t.sh('echo up', 15_000)) === 'up') {
+          // SSH becomes available before login LaunchAgents have started the signed Driver app.
+          // Do not hand the first screenshot/input call a transport whose daemon is still absent.
+          why = 'its guest Driver never became ready (configure the guest login LaunchAgent)'
+          try {
+            await t.tool('list_apps', {}, { timeoutMs: 15_000 })
+            return
+          } catch (e: any) {
+            // Only a missing daemon is a startup race. Permission/policy failures are not retried.
+            if (!String(e?.message ?? e).includes('Cua Driver daemon is not running')) throw e
+          }
+        }
       }
       await sleep(Number(process.env.CUBICLE_LUME_POLL_MS ?? 2000))
     }

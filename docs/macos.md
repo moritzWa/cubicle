@@ -100,6 +100,19 @@ connection. `CUBICLE_LUME_SSH_USER` and `CUBICLE_SSH_BIN` remain configurable.
 Desktop mouse operations use foreground delivery inside the isolated guest;
 typed arguments reach Cua Driver over stdin, not process arguments.
 
+The signed Driver app must start at guest login, not just during installation.
+Inside the guest, install a user LaunchAgent at
+`~/Library/LaunchAgents/com.cubicle.driver-login.plist` with label
+`com.cubicle.driver-login`, `RunAtLoad: true`, and `ProgramArguments`
+`["/usr/bin/open", "-g", "-j", "/Applications/CuaDriver.app"]`.
+Validate with `plutil -lint`, then load with
+`launchctl bootstrap gui/$(id -u) <plist path>`. Do not overwrite an existing
+entry without inspecting it. This starts the signed app, preserving its TCC
+identity; it does not start a host daemon. Direct-backend boot waits for
+`cua-driver call list_apps` after SSH is ready, because Remote Login can
+answer before the login app is running. It retries only the missing-daemon
+startup error, not permission or policy failures.
+
 ### Viewer and clipboard
 
 Lume's VNC server is Apple's Virtualization framework VNC server
@@ -139,29 +152,37 @@ It requires an exclusive claim and
 An optional `CUBICLE_REAL_LUME_ARTIFACT` path saves a browser screenshot.
 
 The legacy guest cua-spacesd display can leave Lume VNC showing a stale boot
-frame. This test temporarily boots out that guest service and restores it in
-`finally`; the live desktop and VNC input passed without it. This is not proof
-of viewer coexistence with the legacy service, nor permission to disable it
-permanently. Resolve that display transition and test stop/sleep through MCP
-before shared-Mac cutover. Neither shared Mac has been switched by this test.
+frame. If that service is loaded, the viewer test temporarily boots it out
+and restores it in `finally`. If it is already disabled following an approved
+cutover, the test leaves it absent. This is not proof of viewer coexistence.
+
+The gated `test/lume-cold-start.integration.test.ts` requires an already-cut-over,
+exclusively claimed shared Mac and `CUBICLE_AGENT_TOKEN`. Run with
+`CUBICLE_REAL_LUME_COLD=1 CUBICLE_REAL_LUME_VM=<vm>`. It drives a fresh real MCP
+server, stops the VM, requests a screenshot as the first cold-boot call, verifies
+the old guest service is absent, types Unicode through MCP into its own TextEdit
+fixture, and reads back the saved file. It then uses Cubicle's service sleep
+path and checks that MCP resumes the same kernel UUID and file. MCP has no
+dedicated sleep tool; the lifecycle sweep uses that service path. The test
+finishes with the VM stopped. Run it before calling a cutover verified.
 
 ### What still depends on Cua
 
 - The VM images (`ghcr.io/trycua/macos:26`) are Cua's and still contain cua-spacesd; it is simply unused.
 - The `lume` binary comes from Cua's runtime folder unless one is on PATH; `lume serve` is run today by Cua Spaces (port 7777). Without Spaces, run `lume serve --port 7777` yourself (launchd) if you want suspend.
 - The guest Cua Driver (MIT) and the interactive permission grants.
-- The two shared Macs are still registered as `cua-lume` until the cutover below.
+- Each adopted Mac keeps its recorded backend until an explicit cutover below.
 
-### Cutting over the two shared Macs (gated; not done)
+### Cutting over shared Macs (gated)
 
-Both are claimed by other sessions, so do each in a window when nobody holds it
+Do each in a window when nobody else holds it
 (`cubicle computers`, `~/.claude/scripts/space-lease.py`), one at a time:
 
 1. Check the host: `lume --version` (0.7.x), `lume ls` lists the VM, `lume serve` answers on `CUBICLE_LUME_URL` (start one if Cua Spaces is gone), free disk above the guard.
 2. Claim the Mac through Cubicle and start it (`computer_claim`, any tool call). It resumes from its saved state through the Cua-based backend, so nothing changes yet.
-3. Inspect the guest read-only: `lume ssh <vm> -- ls ~/.local/bin/cua-driver` and `~/.local/bin/cua-driver permissions status --json`. Install and grant per Guest setup if missing, from the guest's own display, then stop (not suspend) the Mac through Cubicle.
+3. Inspect the guest read-only: `lume ssh <vm> -- ls ~/.local/bin/cua-driver` and `~/.local/bin/cua-driver permissions status --json`. With explicit setup/cutover approval, install and grant per Guest setup if missing, configure its login entry, and record the old guest service's enabled state. Disable the old service for future logins with `launchctl disable gui/$(id -u)/com.trycua.spacesd`; keep its app and plist installed. Stop (not suspend) the Mac through Cubicle.
 4. Run the real test on that VM in the same window: `CUBICLE_REAL_LUME=1 CUBICLE_REAL_LUME_VM=<vm> bun test test/lume-direct.real.test.ts --timeout 1800000` (screenshot, clipboard, RFB handshake; no clicks, no typing). Fix anything it finds before step 5. It leaves the VM stopped or suspended as it found it.
 5. Dry run the move: `bun bin/lume-direct-cutover.ts <computer name>`. It checks that the Mac is stopped, has no raw-cua holder, and that its ledger identity still matches Cua's own record. Then `--apply` rewrites only the ledger row (backend `lume-direct`, bare VM name, new identity) and writes a rollback file under `~/.cubicle/migrations/`. Pass `--trust-ledger-uid` only if Cua's record is already gone.
-6. Verify through MCP: `computer_screenshot`, `computer_shell` (`sw_vers`), `computer_key`, one stop and one sleep.
-7. Rollback at any point: `bun bin/lume-direct-cutover.ts <computer name> --rollback --apply`.
+6. Cold-boot and run both gated cold-start and viewer tests. Supply `CUBICLE_AGENT_TOKEN` to the viewer test to issue and revoke its actual viewer grant through a fresh MCP server. Do not remove Spaces or touch another VM.
+7. Rollback: while direct SSH still works, unload/remove only the Driver login entry created for this cutover and restore the old guest service's recorded enabled state. Stop the VM, then run `bun bin/lume-direct-cutover.ts <computer name> --rollback --apply`. Its backend rollback receipt does not change guest service configuration.
 8. Only after both Macs ran on `lume-direct` for a while: stop running `lume serve` through Cua Spaces, then uninstall Spaces.

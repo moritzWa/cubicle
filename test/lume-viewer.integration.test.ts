@@ -10,6 +10,8 @@ import { setVncViewer, novncViewer } from '../src/backend/viewer'
 import { Ledger } from '../src/ledger'
 import { sessionFromEnv } from '../src/identity'
 import { out } from '../src/profiles'
+import { Client } from '@modelcontextprotocol/sdk/client/index.js'
+import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
 
 const vm = process.env.CUBICLE_REAL_LUME_VM ?? ''
 const enabled = process.env.CUBICLE_REAL_LUME_VIEWER === '1' && !!vm
@@ -30,12 +32,16 @@ test.skipIf(!enabled)('real Mac noVNC renders and types through guest Chromium; 
   let forward: Bun.Subprocess | undefined, chrome: Bun.Subprocess | undefined
   let ws: WebSocket | undefined
   let grant: Awaited<ReturnType<typeof mac.viewer>> | undefined
+  let mcp: Client | undefined
   let ownWindow: any
   try {
     // The old service's virtual display can leave Lume's physical framebuffer on its boot image.
     // Hold the exclusive claim and restore this service even if a viewer assertion fails.
-    await out(mac, 'launchctl bootout gui/$(id -u)/com.trycua.spacesd')
-    paused = true
+    const legacyLoaded = await out(mac, 'if launchctl print gui/$(id -u)/com.trycua.spacesd >/dev/null 2>&1; then printf loaded; fi')
+    if (legacyLoaded === 'loaded') {
+      await out(mac, 'launchctl bootout gui/$(id -u)/com.trycua.spacesd')
+      paused = true
+    }
     await mac.writeFile(file, '')
     await out(mac, `open -a TextEdit ${file}`)
     for (let i = 0; i < 40; i++) {
@@ -49,8 +55,28 @@ test.skipIf(!enabled)('real Mac noVNC renders and types through guest Chromium; 
     await linux.create(name)
     const guest = await linux.connect(name)
     setVncViewer(novncViewer)
-    grant = await mac.viewer({ ttlMs: 180_000 })
-    const viewer = new URL(grant.url)
+    let url: string
+    if (process.env.CUBICLE_AGENT_TOKEN) {
+      mcp = new Client({ name: 'cubicle-real-mac-viewer', version: '1' })
+      await mcp.connect(new StdioClientTransport({
+        command: process.execPath,
+        args: [join(import.meta.dir, '../bin/mcp.ts')],
+        env: Object.fromEntries(Object.entries(process.env).filter((entry): entry is [string, string] => entry[1] !== undefined)),
+        stderr: 'inherit',
+      }))
+      const result = await mcp.callTool({ name: 'computer_takeover', arguments: {
+        agent_token: process.env.CUBICLE_AGENT_TOKEN, computer: vm, reason: 'exclusive real viewer acceptance', minutes: 3,
+      } })
+      if (result.isError) throw new Error(JSON.stringify(result.content))
+      const text = (result.content as any[]).filter(c => c.type === 'text').map(c => c.text).join('\n')
+      const match = text.match(/open (https?:\/\/\S+)/)
+      if (!match) throw new Error('MCP takeover did not return a viewer URL')
+      url = match[1]!
+    } else {
+      grant = await mac.viewer({ ttlMs: 180_000 })
+      url = grant.url
+    }
+    const viewer = new URL(url)
     const listener = Bun.listen({ hostname: '127.0.0.1', port: 0, socket: { data() {} } })
     const cdpPort = listener.port
     listener.stop(true)
@@ -126,6 +152,11 @@ test.skipIf(!enabled)('real Mac noVNC renders and types through guest Chromium; 
   } finally {
     try {
       ws?.close(); grant?.revoke(); closeAllViewers()
+      if (mcp) {
+        try {
+          await mcp.callTool({ name: 'computer_takeover_end', arguments: { agent_token: process.env.CUBICLE_AGENT_TOKEN, computer: vm } })
+        } finally { await mcp.close() }
+      }
       chrome?.kill('SIGTERM'); if (chrome) await chrome.exited
       forward?.kill('SIGTERM'); if (forward) await forward.exited
       if (helper) await linux.destroy(name)
