@@ -163,6 +163,19 @@ describe('identity round trip', () => {
     expect(w.ledger.branch(row.branch_id!)!.state).toBe('active')
   })
 
+  test('stop saves the identity first, so the logins survive a computer that never boots again', async () => {
+    const w = world()
+    const A = w.agent('a')
+    const a = await signIn(w, A, 'a-box', ['sess'])
+    await w.svc.checkpoint(A, a.id, { identity: 'x' })
+    const db = new Database(join(w.home(a), COOKIES))
+    db.query("INSERT INTO cookies VALUES ('.example.test', 'later', 'v')").run()
+    db.close()
+    await w.svc.stop(A, a.id)
+    const b = await w.svc.create(A, 'b-box', { identity: 'x' })
+    expect(cookieNames(join(w.home(b), COOKIES))).toEqual(['later', 'sess'])
+  })
+
   test('finish is idempotent: asking again reports it without touching anything', async () => {
     const w = world()
     const A = w.agent('a')
@@ -693,7 +706,7 @@ describe('sweep', () => {
     await w.svc.stop(A, a.id)
     const lc = new Lifecycle(w.svc, { now: w.now, signals: none, nightlyWindow: [0, 0] })
     w.advance(13 * DAY)
-    expect(await lc.sweep()).toEqual([])
+    expect((await lc.sweep()).filter((d) => d.action !== 'pruned')).toEqual([]) // stop saved a second generation; the first expires
     expect(w.fake.vms.has(a.cua_id!)).toBe(true)
     const waiting = new Lifecycle(w.svc, { now: w.now, signals: { wakes: () => [{ session: 's', due: w.now() + DAY, status: 'pending' }], paused: () => false }, nightlyWindow: [0, 0] })
     w.advance(10 * DAY)

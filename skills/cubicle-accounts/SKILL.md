@@ -53,7 +53,9 @@ identity and project, and end it with `computer_finish`.
    untouched; fix it and call `computer_finish` again. Never ask the user to delete a VM.
 6. A site may sign a copied session out (rotating tokens, device binding). Log in again normally.
 
-`computer_stop` only powers off and keeps the computer; it is not a finish. The sweep
+`computer_stop` only powers off and keeps the computer; it is not a finish. Never
+stop before finishing: `computer_finish` needs a running computer and has to boot a
+stopped one again, which can fail on a busy Mac. The sweep
 never retires a computer for being idle alone (only after 14 days unused, with nothing pending), so do not leave the
 ending to it.
 

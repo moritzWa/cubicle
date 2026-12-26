@@ -273,12 +273,13 @@ server.registerTool(
   'computer_stop',
   {
     title: 'Stop',
-    description: 'Shut the computer down, keeping its disk, logins and files. The next tool call starts the same computer again.',
+    description: 'Shut the computer down, keeping its disk, logins and files. The next tool call starts the same computer again. Do not stop before computer_finish: finish a running computer directly.',
     inputSchema: identity,
   },
   safe(async (a) => {
     const c = await svc.stop(caller(a), a.computer)
-    return text(`stopped ${c.name}`)
+    const unsaved = c.disposable && !c.identity_id && !c.project_id ? ': nothing was saved to an identity or project, so its logins exist only on this disk' : ''
+    return text(`stopped ${c.name}${unsaved}`)
   }),
 )
 

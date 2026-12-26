@@ -484,6 +484,12 @@ export class Cubicle {
   async stop(caller: Caller, ref?: string, opts: { actor?: string; reason?: string; sleep?: boolean } = {}) {
     const c = this.resolve(caller, ref)
     if (caller.kind === 'agent' && c.owner === SHARED) this.takeClaim(caller, c)
+    // Save while it is still up: the next boot can fail. The sweep (sleep) checkpoints by itself.
+    if (!opts.sleep && (c.identity_id || c.project_id) && c.cua_id && (await this.backend(c).status(c.cua_id)).status === 'running') {
+      await this.checkpoint(caller, c.id, { actor: opts.actor }).catch((e) =>
+        this.ledger.log(opts.actor ?? actorName(caller), c.id, 'checkpoint_failed', String(e?.message ?? e).slice(0, 300)),
+      )
+    }
     await this.locks.run(c.id, async () => {
       const cur = this.recheck(caller, c)
       if (cur.state === 'archived') return
