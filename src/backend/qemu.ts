@@ -43,7 +43,7 @@ const CPUS = () => Number(process.env.CUBICLE_QEMU_CPUS ?? 2)
 const DISK_GB = () => Number(process.env.CUBICLE_QEMU_DISK_GB ?? 20)
 const ACCEL = () => process.env.CUBICLE_QEMU_ACCEL ?? 'hvf'
 const CPU_MODEL = () => process.env.CUBICLE_QEMU_CPU ?? 'host'
-const BOOT_TIMEOUT_MS = () => Number(process.env.CUBICLE_QEMU_BOOT_TIMEOUT_MS ?? 180_000)
+const BOOT_TIMEOUT_MS = () => Number(process.env.CUBICLE_QEMU_BOOT_TIMEOUT_MS ?? 900_000)
 /** Prints "up" once the desktop answers; a test with a fake guest overrides it. */
 const READY_CMD = () => process.env.CUBICLE_QEMU_READY_CMD ?? 'DISPLAY=:1 xdotool getdisplaygeometry >/dev/null 2>&1 && echo up'
 export const GUEST_USER = 'cua'

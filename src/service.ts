@@ -361,7 +361,9 @@ export class Cubicle {
         this.ledger.log(owner, id, 'create_failed', String(e?.message ?? e).slice(0, 500))
         throw e
       }
-      this.ledger.updateComputer(id, { state: 'unavailable', cua_id: row.cua_id ?? vmName })
+      // A backend that cleaned up after itself left no VM: do not keep a dead computer holding the name.
+      const gone = !made && (await backend.status(vmName).then((s) => s.status === 'missing', () => false))
+      this.ledger.updateComputer(id, { state: gone ? 'erased' : 'unavailable', cua_id: row.cua_id ?? vmName })
       this.ledger.log(owner, id, 'create_failed', String(e?.message ?? e).slice(0, 500))
       throw e
     }
