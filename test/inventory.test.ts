@@ -358,6 +358,7 @@ esac
     mkRow('cmp_idle', 'cubicle-idle-1111', 'stopped')
     mkRow('cmp_live', 'cubicle-live-2222', 'running')
     L.insertComputer({ id: 'cmp_old', name: 'old', owner, backend: 'cua-qemu', cua_id: 'local:cubicle-old-0000', cua_uid: null, state: 'erased', image: null, chromium_version: null, profiles: [], disk_paths: [] })
+    L.insertComputer({ id: 'cmp_native', name: 'native', owner, backend: 'qemu', cua_id: 'cubicle-native-5555', cua_uid: null, state: 'stopped', image: null, chromium_version: null, profiles: [], disk_paths: [] })
     L.db.query('UPDATE events SET at = ?').run(new Date(Date.now() - 10 * D).toISOString())
     L.db.query('UPDATE computers SET last_used_at = ?').run(new Date(Date.now() - 10 * D).toISOString())
     L.close()

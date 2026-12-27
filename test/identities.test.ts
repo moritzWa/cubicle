@@ -333,6 +333,17 @@ describe('finish preconditions and failures', () => {
     delete process.env.CUBICLE_HOLDS_FILE
   })
 
+  test('the legacy hold list does not hold native QEMU computers it cannot list', async () => {
+    process.env.CUBICLE_HOLDS_FILE = join(root, 'no-such-holds.json')
+    const w = world({ holdCheck: undefined })
+    const a = await w.svc.create(w.agent('a'), 'native')
+    w.ledger.updateComputer(a.id, { disposable: false })
+    const old = w.ledger.computer(a.id)!
+    expect(() => w.svc.assertNotHeld(old, 'retirement')).toThrow(/held by the migration inventory/)
+    expect(() => w.svc.assertNotHeld({ ...old, backend: 'qemu' }, 'retirement')).not.toThrow()
+    delete process.env.CUBICLE_HOLDS_FILE
+  })
+
   test('a plain computer needs an identity or project, or an explicit discard', async () => {
     const w = world()
     const A = w.agent('a')

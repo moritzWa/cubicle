@@ -639,6 +639,7 @@ export async function buildInventory(src: Sources, th: Thresholds = THRESHOLDS):
   // ledger rows with no Cua VM behind them
   const ledgerOnly: LedgerOnly[] = []
   for (const r of ledger?.computers ?? []) {
+    if (r.backend === 'qemu') continue // never a Cua VM, so its absence there says nothing
     const k = r.cua_id ? bare(r.cua_id) : null
     if (k && known.has(k)) continue
     if (r.state === 'erased' || r.state === 'archived') {

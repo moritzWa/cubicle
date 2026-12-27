@@ -641,6 +641,8 @@ export class Cubicle {
   }
 
   private holdDecision(c: Computer): HoldDecision {
+    // Native QEMU computers are not part of the legacy Cua migration inventory, which cannot list them.
+    if (c.backend === 'qemu') return { held: false, verdict: 'migratable', reasons: ['native QEMU computer'] }
     return (this.opts.holdCheck ?? holdCheckFor())(c)
   }
 
