@@ -539,7 +539,8 @@ export class QemuBackend implements Backend {
       const p = Bun.spawn(argv, { stdin: 'ignore', stdout: 'pipe', stderr: 'pipe' })
       const [, err, code] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text(), p.exited])
       if (code !== 0) {
-        lastErr = err.trim().slice(0, 400)
+        if (code === 75) throw new Error(`no capacity to boot ${name}: agent-bouncer gave up waiting (the VM itself did not fail; retry to queue again)`)
+        lastErr = err.trim().slice(-400)
         if (/address already in use|Could not set up host forwarding/i.test(err)) continue
         throw new Error(`qemu failed to start ${name}: ${lastErr}`)
       }

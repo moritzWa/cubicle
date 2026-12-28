@@ -108,7 +108,7 @@ describe('boots go through agent-bouncer', () => {
   test('a macOS VM start is admitted with its own RAM, then runs', async () => {
     await new LumeBackend().start('local:office')
     const [call] = bouncerCalls()
-    expect(call).toContain('run --wait')
+    expect(call).toContain('run --wait --max-wait 7200')
     expect(call).toContain('--no-reap')
     expect(call).toContain('--label cubicle boot office')
     expect(call).toContain('--expect-ram 6144mb')

@@ -8,7 +8,7 @@ import { existsSync } from 'node:fs'
 export type Admit = { label: string; ramGb: number; cores: number; secs: number }
 
 const BIN = () => process.env.CUBICLE_BOUNCER_BIN ?? `${process.env.HOME}/.local/bin/agent-bouncer`
-const MAX_WAIT_SECS = () => process.env.CUBICLE_BOUNCER_MAX_WAIT ?? '900'
+const MAX_WAIT_SECS = () => process.env.CUBICLE_BOUNCER_MAX_WAIT ?? '7200'
 
 export const bouncerOn = () => process.env.CUBICLE_BOUNCER !== 'off' && existsSync(BIN())
 
