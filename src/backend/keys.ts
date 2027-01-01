@@ -69,7 +69,7 @@ const PUNCT: Record<string, string> = {
 export type DriverCall = { tool: string; args: Record<string, unknown> }
 
 /**
- * A chord as a Cua Driver call on the frontmost app: hotkey for chords with
+ * A chord as a Cua Driver call on the frontmost app: press_key with modifiers for chords with
  * modifiers, press_key for a named key, type_text for a lone character
  * (punctuation, "@", accented letters), which have no key name.
  */
@@ -85,9 +85,9 @@ export function driverKey(chord: string): DriverCall {
   else if (/^f([1-9]|1[0-2])$/.test(k)) key = k
   else if (/^[a-z0-9]$/.test(k)) key = k
   else if ([...main].length === 1) {
-    if (modifiers.length) return { tool: 'hotkey', args: { scope: 'desktop', keys: [...modifiers, main] } }
+    if (modifiers.length) return { tool: 'press_key', args: { scope: 'desktop', key: main, modifiers } }
     return { tool: 'type_text', args: { scope: 'desktop', text: main } }
   } else throw new Error(`unknown key "${main}"`)
-  if (modifiers.length) return { tool: 'hotkey', args: { scope: 'desktop', keys: [...modifiers, key] } }
-  return { tool: 'press_key', args: { scope: 'desktop', key } }
+  // Cua Driver 0.91 dropped the hotkey tool; press_key takes the modifiers.
+  return { tool: 'press_key', args: { scope: 'desktop', key, ...(modifiers.length ? { modifiers } : {}) } }
 }

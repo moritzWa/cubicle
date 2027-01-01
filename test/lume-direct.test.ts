@@ -19,18 +19,18 @@ import { cutover } from '../src/backend/lume-direct-cutover'
 import { newId } from '../src/ledger'
 
 describe('key chords for the Cua Driver', () => {
-  test('modifiers make a hotkey, a named key a press_key, a lone character typed text', () => {
+  test('modifiers and named keys are a press_key, a lone character typed text', () => {
     expect(driverKey('Return')).toEqual({ tool: 'press_key', args: { scope: 'desktop', key: 'return' } })
-    expect(driverKey('cmd+space')).toEqual({ tool: 'hotkey', args: { scope: 'desktop', keys: ['cmd', 'space'] } })
-    expect(driverKey('ctrl+shift+L')).toEqual({ tool: 'hotkey', args: { scope: 'desktop', keys: ['ctrl', 'shift', 'l'] } })
-    expect(driverKey('alt+Tab')).toEqual({ tool: 'hotkey', args: { scope: 'desktop', keys: ['option', 'tab'] } })
+    expect(driverKey('cmd+space')).toEqual({ tool: 'press_key', args: { scope: 'desktop', key: 'space', modifiers: ['cmd'] } })
+    expect(driverKey('ctrl+shift+L')).toEqual({ tool: 'press_key', args: { scope: 'desktop', key: 'l', modifiers: ['ctrl', 'shift'] } })
+    expect(driverKey('alt+Tab')).toEqual({ tool: 'press_key', args: { scope: 'desktop', key: 'tab', modifiers: ['option'] } })
     expect(driverKey('F5')).toEqual({ tool: 'press_key', args: { scope: 'desktop', key: 'f5' } })
     expect(driverKey('BackSpace')).toEqual({ tool: 'press_key', args: { scope: 'desktop', key: 'delete' } })
-    expect(driverKey('cmd+1')).toEqual({ tool: 'hotkey', args: { scope: 'desktop', keys: ['cmd', '1'] } })
-    expect(driverKey('cmd+minus')).toEqual({ tool: 'hotkey', args: { scope: 'desktop', keys: ['cmd', '-'] } })
+    expect(driverKey('cmd+1')).toEqual({ tool: 'press_key', args: { scope: 'desktop', key: '1', modifiers: ['cmd'] } })
+    expect(driverKey('cmd+minus')).toEqual({ tool: 'press_key', args: { scope: 'desktop', key: '-', modifiers: ['cmd'] } })
     expect(driverKey('@')).toEqual({ tool: 'type_text', args: { scope: 'desktop', text: '@' } })
     expect(driverKey('é')).toEqual({ tool: 'type_text', args: { scope: 'desktop', text: 'é' } })
-    expect(driverKey('cmd++')).toEqual({ tool: 'hotkey', args: { scope: 'desktop', keys: ['cmd', '+'] } })
+    expect(driverKey('cmd++')).toEqual({ tool: 'press_key', args: { scope: 'desktop', key: '+', modifiers: ['cmd'] } })
     expect(() => driverKey('hyper+x')).toThrow('unknown modifier')
     expect(() => driverKey('shift')).toThrow('modifier')
     expect(() => driverKey('nonsense')).toThrow('unknown key')
@@ -289,7 +289,7 @@ describe('LumeDirectBackend against a fake lume, ssh and lume serve', () => {
       const drv = `'/Users/lume/.local/bin/cua-driver' call`
       expect(g[0]).toBe(`guest: ${drv} click '{"scope":"desktop","x":10,"y":20,"delivery_mode":"foreground"}'`)
       expect(g[1]).toContain(`${drv} drag '{"scope":"desktop","from_x":1,"from_y":2,"to_x":3,"to_y":4,"delivery_mode":"foreground"}'`)
-      expect(g[2]).toContain(`${drv} hotkey '{"scope":"desktop","keys":["cmd","space"]}'`)
+      expect(g[2]).toContain(`${drv} press_key '{"scope":"desktop","key":"space","modifiers":["cmd"]}'`)
       expect(g[3]).toContain(`${drv} press_key '{"scope":"desktop","key":"return"}'`)
       const png = await t.screenshot()
       expect(new TextDecoder().decode(png)).toBe('PNGBYTES')

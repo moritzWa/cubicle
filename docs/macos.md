@@ -59,7 +59,7 @@ are FSL and are not used):
 | Stop | `sync` in the guest, then `lume stop <vm> --timeout 60` (`--force` after 90 s) |
 | Sleep | `POST /lume/vms/<vm>/suspend`. Lume can only suspend a VM that its own server process runs, so start goes through `lume serve` whenever one answers; a VM started with `lume run --detach` falls back to a plain stop |
 | Shell, files | Plain SSH with a managed per-VM Cubicle key, or `CUBICLE_LUME_SSH_KEY`. BatchMode and strict host-key checking use a pinned guest host key and a stable VM alias, not the changing NAT address. Without a key, falls back to `lume ssh` and `lume cp`; `lume cp` failed on the tested guest, so set up the key before acceptance. Typed text, clipboard text and file contents never go on a command line |
-| Screenshot, click, drag, type, key | the guest's Cua Driver: `cua-driver call get_desktop_state`, `click`, `drag`, `type_text`, `press_key`, `hotkey`, all with `scope: "desktop"`, over that ssh. Chords use the same names as on Linux (`cmd+space`, `Return`); a lone character such as `@` is typed as text |
+| Screenshot, click, drag, type, key | the guest's Cua Driver: `cua-driver call get_desktop_state`, `click`, `drag`, `type_text`, `press_key` (chords carry `modifiers`; Driver 0.91 dropped `hotkey`), all with `scope: "desktop"`, over that ssh. Chords use the same names as on Linux (`cmd+space`, `Return`); a lone character such as `@` is typed as text |
 | Backup | the same APFS clone of the bundle as above; the manifest carries the Lume identity |
 | Viewer | Lume's VNC server (see below) behind a `VncViewer` |
 | Binary | `CUBICLE_LUME_BIN`, else `lume` on PATH, else the newest `~/.cua/runtimes/lume/*/lume` (only the binary is taken from there) |
