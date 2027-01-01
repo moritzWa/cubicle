@@ -13,6 +13,7 @@ import { GATEWAY_HOST, GATEWAY_PORT } from './backend/qemu-net'
 export type Check = { ok: boolean; name: string; detail: string; optional?: boolean }
 
 const which = (bin: string) => {
+  if (!Bun.which(bin)) return null // spawnSync throws for a missing binary (no Cua Spaces installed)
   const r = Bun.spawnSync([bin, '--version'])
   return r.success ? r.stdout.toString().trim().split('\n')[0]! : null
 }
